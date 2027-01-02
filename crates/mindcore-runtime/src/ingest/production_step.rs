@@ -2034,10 +2034,12 @@ impl<'a> Session<'a> {
 
 /// Pre-classify an `IngestRole::Access` request using `judge`.
 ///
-/// Short-circuits only high-certainty `access: "none"` (which requires no
-/// verbatim `anchors` or `date_quote`). Every other access class, weak
-/// companion Noul, redline, or uncertain band returns `Ok(None)` so the caller
-/// falls back to `Reasoner`. Judge errors propagate unchanged.
+/// Short-circuits only when companion `Noul` `any_access_fits` falls in
+/// `JudgeBand::No` (`ChoiceGate::NoApplicableOption` -> `access: "none"`,
+/// which requires no verbatim `anchors` or `date_quote`). Every substantive
+/// non-`none` access class, uncertain-band companion `Noul`, redline, or
+/// uncertain choice returns `Ok(None)` so the caller falls back to `Reasoner`.
+/// Judge errors propagate unchanged.
 async fn try_judge_ingest_access(
     judge: &dyn mindcore_spi::Judge,
     payload: &str,

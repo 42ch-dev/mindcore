@@ -755,6 +755,31 @@ async fn suite1_judge_eval_fixture_all_43_cases() {
                                 assert!(
                                     matches!(gate, ChoiceGate::NoApplicableOption { companion_noul } if (companion_noul - 0.02).abs() < 1e-9)
                                 );
+                                // In `ingest_access`, NoApplicableOption maps to NoneShortCircuit (never `receipt`).
+                                let access_criteria =
+                                    compose_ingest_access_judge_criteria().unwrap();
+                                let mut full_answers = response.answers.clone();
+                                full_answers.insert(
+                                    INGEST_ACCESS_Q_PROMPT_INJECTION.into(),
+                                    JudgeAnswer::Noul { noul: 0.01 },
+                                );
+                                full_answers.insert(
+                                    INGEST_ACCESS_L2_AMBIGUITY_REDLINE.into(),
+                                    JudgeAnswer::Noul { noul: 0.01 },
+                                );
+                                let full_resp = JudgeResponse {
+                                    answers: full_answers,
+                                    ..response.clone()
+                                };
+                                assert_eq!(
+                                    evaluate_ingest_access_judge(
+                                        &access_criteria,
+                                        &full_resp,
+                                        &thresholds
+                                    )
+                                    .unwrap(),
+                                    IngestAccessJudgeOutcome::NoneShortCircuit
+                                );
                             }
                             "choice_p_max_low" | "choice_p_max_ok_margin_narrow" => {
                                 assert!(

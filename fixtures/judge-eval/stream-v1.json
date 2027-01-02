@@ -359,8 +359,8 @@
       "expected": {
         "validation": "ok",
         "coerced_to_no": false,
-        "with_reasoner": { "route": "escalated_reasoner", "action": "escalate", "fallback_reason": "choice_companion_noul_low" },
-        "judge_only": { "route": "held_pending", "action": "escalate", "held_pending": true, "fallback_reason": "choice_companion_noul_low" }
+        "with_reasoner": { "route": "judge_settled", "action": "access_none" },
+        "judge_only": { "route": "judge_settled", "action": "access_none" }
       }
     },
     {

@@ -292,9 +292,11 @@ containing:
 - `usage`: `{ input_tokens, output_tokens }` from `JudgeUsage`.
 - `escalated`: boolean indicating whether the decision escalated beyond direct `Judge` handling.
 - `escalation_reason`: optional string present when escalated to `Reasoner` or held `Pending`.
-- `route`: compact route label (for example `judge_direct`, `judge_redline_escalate`,
-  `judge_escalated_to_reasoner`, `judge_only_pending`, `judge_ingest_access_none`,
-  `judge_ingest_review_accept`, or `judge_ingest_review_reject`).
+- `route`: compact route label emitted by the workflow (for example `judge_direct_promote`,
+  `judge_direct_drop`, `judge_redline_escalate`, `judge_escalated_to_reasoner`,
+  `judge_only_pending`, `judge_only_reasoner_unavailable`, `judge_consolidate_no_change`,
+  `judge_consolidate_redline_escalate`, `judge_policy_human_review`, `judge_policy_rejected`,
+  `judge_ingest_access_none`, `judge_ingest_review_accept`, or `judge_ingest_review_reject`).
 - `signals`: compact non-PII probability/band summary per question ID.
 
 Client-side monotonic latency is not present in the System One wire envelope and is measured by the
