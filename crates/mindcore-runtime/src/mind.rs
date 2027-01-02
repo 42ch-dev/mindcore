@@ -7449,7 +7449,7 @@ impl Mind {
                 .await
             {
                 Ok(()) => {}
-                // A fenced or archived subject's markers stay dismissible; the live recall grant
+                // A fenced or archived subject's markers stay dismissible; the live review grant
                 // and space freeze checks still refuse.
                 Err(reject) if reject.code == SpokeRejectCode::SubjectFenced => {}
                 Err(reject) => return Err(reject.into_spoke()),
@@ -7840,6 +7840,9 @@ impl Mind {
             Ok(outcome) => outcome,
             Err(error) => return SpokeResult::Reject(workflow_reject(error)),
         };
+        if matches!(outcome, DeliberateOutcome::Settled { .. }) {
+            return SpokeResult::Ok(outcome);
+        }
         match self
             .settle_deliberation(deliberation, receipt_slot, outcome)
             .await

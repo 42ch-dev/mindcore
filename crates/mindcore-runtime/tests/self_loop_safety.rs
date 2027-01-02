@@ -2713,7 +2713,7 @@ async fn dismissed_absorb_escalation_unblocks_skip_escalated_absorb_pending() {
     assert_eq!(first.items.len(), 1);
     assert!(first.items[0].escalation.is_some());
     assert_eq!(reasoner.calls(), 1);
-    let escalation_id = ok(handle.list_escalations().await)
+    let esc_0 = ok(handle.list_escalations().await)
         .into_iter()
         .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
         .expect("the escalated candidate is listed")
@@ -2735,7 +2735,7 @@ async fn dismissed_absorb_escalation_unblocks_skip_escalated_absorb_pending() {
     );
     assert_eq!(reasoner.calls(), 1);
 
-    ok(handle.dismiss_escalation(&escalation_id).await);
+    ok(handle.dismiss_escalation(&esc_0).await);
 
     let unlocked = ok(handle
         .absorb_pending(&AbsorbPendingRequest {
@@ -2758,24 +2758,213 @@ async fn dismissed_absorb_escalation_unblocks_skip_escalated_absorb_pending() {
         "the re-presented candidate is decided again by the reasoner"
     );
     assert_eq!(reasoner.calls(), 2);
+    let esc_1 = ok(handle.list_escalations().await)
+        .into_iter()
+        .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+        .expect("the re-escalation after dismissal is listed")
+        .escalation_id;
+    assert_ne!(
+        esc_1, esc_0,
+        "a dismissed candidate re-escalates under a fresh visible escalation id"
+    );
 
-    let direct = ok(handle
+    let skipped_after_reescalation = ok(handle
         .absorb_pending(&AbsorbPendingRequest {
             subject_id: SUBJECT,
             context: None,
             max_candidates: 10,
             idempotency_key: "reg6-sweep-4",
             cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert!(
+        skipped_after_reescalation.items.is_empty(),
+        "skip_escalated skips the new visible escalation: {skipped_after_reescalation:?}"
+    );
+    assert_eq!(
+        reasoner.calls(),
+        2,
+        "skip_escalated must not burn another reasoner call on the re-escalated candidate"
+    );
+
+    let replayed = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-5",
+            cursor: None,
             skip_escalated: false,
         })
         .await);
-    assert_eq!(direct.items.len(), 1);
-    assert_eq!(direct.items[0].candidate_id, candidate_id);
+    assert_eq!(replayed.items.len(), 1);
+    assert_eq!(replayed.items[0].candidate_id, candidate_id);
+    assert!(
+        replayed.items[0].escalation.is_some(),
+        "skip_escalated=false replays the recorded escalation"
+    );
     assert_eq!(
         reasoner.calls(),
-        3,
-        "a dismissed escalation is not replayed as a recorded candidate escalation"
+        2,
+        "replaying esc_1 must not call the reasoner again"
     );
+    assert_eq!(
+        ok(handle.list_escalations().await)
+            .into_iter()
+            .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+            .expect("the replayed escalation stays listed")
+            .escalation_id,
+        esc_1,
+        "skip_escalated=false replays esc_1 without writing a new marker"
+    );
+
+    ok(handle.dismiss_escalation(&esc_1).await);
+
+    let unlocked_again = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-6",
+            cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert_eq!(
+        unlocked_again.items.len(),
+        1,
+        "dismissing esc_1 unblocks the candidate again: {unlocked_again:?}"
+    );
+    assert!(unlocked_again.items[0].escalation.is_some());
+    assert_eq!(reasoner.calls(), 3);
+    let esc_2 = ok(handle.list_escalations().await)
+        .into_iter()
+        .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+        .expect("the second re-escalation is listed")
+        .escalation_id;
+    assert_ne!(esc_2, esc_1);
+    assert_ne!(esc_2, esc_0);
+
+    // Backdate esc_0 so compact_retention prunes its marker row while keeping its dismissal row.
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let backdated = sqlx::query(
+        "UPDATE memory_journal SET updated_at = ? \
+         WHERE space_id = ? AND receipt_id = ? AND op = 'mindcore.absorb.escalation'",
+    )
+    .bind("2000-01-01T00:00:00.000Z")
+    .bind(&fixture.space_id)
+    .bind(&esc_0)
+    .execute(&mut *lease)
+    .await
+    .expect("backdate the esc_0 marker");
+    assert_eq!(
+        backdated.rows_affected(),
+        1,
+        "the esc_0 marker row is present before compaction"
+    );
+    drop(lease);
+    let report = ok(handle.compact_retention(chrono::Utc::now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 1,
+        "compact_retention prunes only the over-cutoff esc_0 marker row: {report:?}"
+    );
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let esc_0_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND receipt_id = ?",
+    )
+    .bind(&fixture.space_id)
+    .bind(&esc_0)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("count esc_0 marker rows");
+    assert_eq!(
+        esc_0_rows, 0,
+        "compact_retention prunes the esc_0 marker row"
+    );
+    let esc_0_dismissals: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal \
+         WHERE space_id = ? AND state = 'applied' AND op = 'mindcore.escalation.dismissed' \
+           AND json_extract(result_json, '$.escalation_id') = ?",
+    )
+    .bind(&fixture.space_id)
+    .bind(&esc_0)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("count esc_0 dismissal rows");
+    assert_eq!(
+        esc_0_dismissals, 1,
+        "compact_retention keeps the esc_0 dismissal row"
+    );
+    drop(lease);
+
+    let skipped_after_compact = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-7",
+            cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert!(
+        skipped_after_compact.items.is_empty(),
+        "skip_escalated still skips esc_2 after compaction: {skipped_after_compact:?}"
+    );
+    assert_eq!(reasoner.calls(), 3);
+
+    let replayed_after_compact = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-8",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    assert_eq!(replayed_after_compact.items.len(), 1);
+    assert_eq!(replayed_after_compact.items[0].candidate_id, candidate_id);
+    assert!(replayed_after_compact.items[0].escalation.is_some());
+    assert_eq!(reasoner.calls(), 3);
+    assert_eq!(
+        ok(handle.list_escalations().await)
+            .into_iter()
+            .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+            .expect("esc_2 stays listed after replay")
+            .escalation_id,
+        esc_2,
+        "skip_escalated=false replays esc_2 after compaction"
+    );
+
+    ok(handle.dismiss_escalation(&esc_2).await);
+
+    let unlocked_after_compact = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-9",
+            cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert_eq!(
+        unlocked_after_compact.items.len(),
+        1,
+        "dismissing esc_2 still unblocks the candidate after compaction: {unlocked_after_compact:?}"
+    );
+    assert!(unlocked_after_compact.items[0].escalation.is_some());
+    assert_eq!(reasoner.calls(), 4);
+    let esc_3 = ok(handle.list_escalations().await)
+        .into_iter()
+        .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+        .expect("the post-compaction re-escalation is listed")
+        .escalation_id;
+    assert_ne!(esc_3, esc_2);
+    assert_ne!(esc_3, esc_1);
+    assert_ne!(esc_3, esc_0);
 }
 
 #[tokio::test]
@@ -3079,4 +3268,98 @@ async fn consolidate_lease_lost_before_item_write_rejects_retryably_without_item
             "no consolidated cognition record may land after lease loss"
         );
     }
+}
+
+async fn auto_settle_frozen_deliberate_fails_closed(pre_frozen: bool, keyed: bool) {
+    let fixture = fixture().await;
+    let owner = owner_handle(&fixture).await;
+    let carrier_id = owner.carrier_entry_id().to_owned();
+    let carrier_before = ok(owner.knowledge_get(&carrier_id, None).await).revision;
+    if pre_frozen {
+        ok(owner
+            .freeze(&freeze_request(&fixture.space_id, "r2-001-pre-freeze"))
+            .await);
+    }
+    let reasoner: Arc<dyn Reasoner> = if pre_frozen {
+        Arc::new(ReplyReasoner::new(promote_verdict()))
+    } else {
+        Arc::new(MutatingReasoner::new(
+            owner_handle(&fixture).await,
+            Mutation::Freeze {
+                space_id: fixture.space_id.clone(),
+            },
+            promote_verdict(),
+        ))
+    };
+    let handle = owner_handle(&fixture).await.with_providers(MindProviders {
+        reasoner: Some(reasoner),
+        ..MindProviders::default()
+    });
+    let target = cognition_target(&carrier_id, None);
+    let evidence = [Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let key = keyed.then_some("r2-001-default-policy");
+    let reject = reject_of(
+        handle
+            .deliberate(&Deliberation {
+                target: &target,
+                evidence: &evidence,
+                timeout: Duration::from_secs(5),
+                idempotency_key: key,
+            })
+            .await,
+    );
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::SpaceFrozen,
+        "default AutoSettle deliberate must refuse SpaceFrozen \
+         (pre_frozen={pre_frozen}, keyed={keyed}): {reject:?}"
+    );
+    assert!(
+        ok(owner.cognition_read().await).is_none(),
+        "a frozen refusal appends no cognition record \
+         (pre_frozen={pre_frozen}, keyed={keyed})"
+    );
+    assert_eq!(
+        ok(owner.knowledge_get(&carrier_id, None).await).revision,
+        carrier_before,
+        "a frozen refusal leaves the carrier revision unchanged \
+         (pre_frozen={pre_frozen}, keyed={keyed})"
+    );
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_receipts \
+         WHERE space_id = ? AND op = 'mindcore.deliberate'",
+    )
+    .bind(&fixture.space_id)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("count deliberate receipts");
+    assert_eq!(
+        receipts, 0,
+        "a frozen refusal writes no mindcore.deliberate receipt \
+         (pre_frozen={pre_frozen}, keyed={keyed})"
+    );
+}
+
+#[tokio::test]
+async fn auto_settle_deliberate_refuses_pre_frozen_unkeyed() {
+    auto_settle_frozen_deliberate_fails_closed(true, false).await;
+}
+
+#[tokio::test]
+async fn auto_settle_deliberate_refuses_pre_frozen_keyed() {
+    auto_settle_frozen_deliberate_fails_closed(true, true).await;
+}
+
+#[tokio::test]
+async fn auto_settle_deliberate_refuses_mid_flight_frozen_unkeyed() {
+    auto_settle_frozen_deliberate_fails_closed(false, false).await;
+}
+
+#[tokio::test]
+async fn auto_settle_deliberate_refuses_mid_flight_frozen_keyed() {
+    auto_settle_frozen_deliberate_fails_closed(false, true).await;
 }

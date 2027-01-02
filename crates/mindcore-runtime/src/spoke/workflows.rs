@@ -2186,8 +2186,14 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 return Ok(());
             }
             let revision = candidate.revision.as_u64().unwrap_or(0);
-            let receipt_id =
-                escalation_receipt_id(space_id, subject_id, &escalation.candidate_id, revision)?;
+            let receipt_id = current_escalation_slot(
+                &mut transaction,
+                space_id,
+                subject_id,
+                &escalation.candidate_id,
+                revision,
+            )
+            .await?;
             let mut result = serde_json::to_value(escalation).map_err(|error| {
                 internal(format!("absorb escalation could not be encoded: {error}"))
             })?;
@@ -2268,11 +2274,14 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 return Ok(None);
             }
             let revision = candidate.revision.as_u64().unwrap_or(0);
-            let receipt_id = escalation_receipt_id(space_id, subject_id, candidate_id, revision)?;
-            let dismissed = dismissed_escalation_ids(&mut transaction, space_id).await?;
-            if dismissed.contains(&receipt_id) {
-                return Ok(None);
-            }
+            let receipt_id = current_escalation_slot(
+                &mut transaction,
+                space_id,
+                subject_id,
+                candidate_id,
+                revision,
+            )
+            .await?;
             let Some(existing) = SqliteMemoryRepository
                 .journal_intent(&mut transaction, &space, &receipt_id)
                 .await
@@ -3013,6 +3022,19 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                             .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
                     }
                 }
+                let admission = admission::Admission {
+                    operation: DELIBERATE_OPERATION,
+                    space: &space,
+                    principal: principal_id(principal),
+                    coverage: admission::Coverage::Requirements(Vec::new()),
+                    issuance: None,
+                    subject_gate: subject_id,
+                    placement_gate: None,
+                    freeze_gated: true,
+                };
+                admission::gate(&SqliteMemoryRepository, &mut transaction, &admission)
+                    .await
+                    .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
                 self.revalidate_cited(&mut transaction, principal, space_id, cited)
                     .await?;
                 let header =
@@ -3169,24 +3191,57 @@ fn render<T: serde::Serialize>(request: &T, operation: &str) -> Result<Value, Sp
 }
 
 /// Durable escalation marker key: candidate identity and revision, independent of the caller's
-/// idempotency key.
-fn escalation_receipt_id(
+/// idempotency key. Attempt 0 keeps the historical id; later attempts mix in the attempt index so
+/// a re-escalation after dismissal lands under a fresh, visible marker.
+fn escalation_receipt_id_for_attempt(
     space_id: &str,
     subject_id: &str,
     candidate_id: &str,
     candidate_revision: u64,
+    attempt: u32,
 ) -> Result<String, SpiError> {
-    let key_material = json!({
+    let mut key_material = json!({
         "space_id": space_id,
         "subject_id": subject_id,
         "candidate_id": candidate_id,
         "candidate_revision": candidate_revision,
     });
+    if attempt > 0 {
+        key_material["attempt"] = json!(attempt);
+    }
     let digest = match spoke_operations::jcs_sha256_hex(&key_material) {
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
     };
     Ok(format!("esc_{digest}"))
+}
+
+/// First deterministic escalation receipt id whose attempt slot has not been dismissed: starts at
+/// attempt 0 and steps forward past every dismissed id.
+async fn current_escalation_slot(
+    transaction: &mut Tx<'_>,
+    space_id: &str,
+    subject_id: &str,
+    candidate_id: &str,
+    candidate_revision: u64,
+) -> Result<String, SpiError> {
+    let dismissed = dismissed_escalation_ids(transaction, space_id).await?;
+    let mut attempt = 0u32;
+    loop {
+        let receipt_id = escalation_receipt_id_for_attempt(
+            space_id,
+            subject_id,
+            candidate_id,
+            candidate_revision,
+            attempt,
+        )?;
+        if !dismissed.contains(&receipt_id) {
+            return Ok(receipt_id);
+        }
+        attempt = attempt.checked_add(1).ok_or_else(|| {
+            internal("escalation receipt attempt slots are exhausted".to_string())
+        })?;
+    }
 }
 
 /// Cosine similarity in `[-1.0, 1.0]`, returning `None` on mismatched lengths,
