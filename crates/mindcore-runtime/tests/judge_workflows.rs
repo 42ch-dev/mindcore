@@ -888,10 +888,18 @@ async fn review_and_recall_without_records_write_cannot_mutate_candidate_extensi
             skip_escalated: false,
         })
         .await;
-    assert!(
-        matches!(refused, SpokeResult::Reject(_)),
-        "review+recall caller without records_write must be refused before mutating candidate"
-    );
+    match refused {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                spoke_operations::SpokeRejectCode::NotFound,
+                "missing write grant must return canonical concealed NotFound, got {reject:?}"
+            );
+        }
+        SpokeResult::Ok(other) => {
+            panic!("review+recall caller without records_write must be refused, got {other:?}")
+        }
+    }
     let cand_ext_raw: String =
         sqlx::query_scalar("SELECT extensions_json FROM memory_candidates WHERE candidate_id = ?1")
             .bind(&candidate_id)

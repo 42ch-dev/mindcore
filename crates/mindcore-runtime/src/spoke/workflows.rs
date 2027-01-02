@@ -2370,9 +2370,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             let candidate_head = SqliteMemoryRepository
                 .candidate_head(&mut transaction, &space, target_id)
                 .await
-                .map_err(|error| {
-                    internal(format!("candidate head could not be read: {error}"))
-                })?;
+                .map_err(|error| internal(format!("candidate head could not be read: {error}")))?;
             let can_mirror_candidate = if let Some(head) = candidate_head.as_ref() {
                 let auth_now = Utc::now();
                 let grant_rows =
@@ -2384,7 +2382,11 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 let live_grants = admission::live_wire_grants(&grant_rows, auth_now)
                     .map_err(|reject| internal(reject.into_spoke().message))?;
                 let write_reqs = [
-                    admission::placement_requirement("review", &head.subject_id, &head.capture_scope),
+                    admission::placement_requirement(
+                        "review",
+                        &head.subject_id,
+                        &head.capture_scope,
+                    ),
                     admission::placement_requirement(
                         "records_write",
                         &head.subject_id,
@@ -2403,17 +2405,11 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     auth_now,
                     &write_reqs,
                 );
-                if !provenance.escalated {
-                    if !space_writable {
-                        return Err(SpiError::PolicyRejected(format!(
-                            "space {space_id} is frozen"
-                        )));
-                    }
-                    if !has_write_grant {
-                        return Err(SpiError::PolicyRejected(format!(
-                            "principal {requester} lacks review/records_write authority on candidate {target_id}"
-                        )));
-                    }
+                if !provenance.escalated && (!space_writable || !has_write_grant) {
+                    // Defer freeze/coverage refusal to `review_candidate`/`update_candidate` so
+                    // canonical concealed `NotFound` / `SpaceFrozen` codes remain intact without
+                    // mutating `memory_candidates` or persisting an unapplied direct-settlement row.
+                    return Ok(());
                 }
                 space_writable && has_write_grant && !provenance.escalated
             } else {
@@ -2461,8 +2457,8 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     internal(format!("candidate extensions could not be read: {error}"))
                 })?;
                 if let Some(raw_ext) = existing_ext {
-                    let mut ext_obj: Map<String, Value> = serde_json::from_str(&raw_ext)
-                        .map_err(|error| {
+                    let mut ext_obj: Map<String, Value> =
+                        serde_json::from_str(&raw_ext).map_err(|error| {
                             internal(format!("candidate extensions invalid: {error}"))
                         })?;
                     let mindcore_entry = ext_obj
