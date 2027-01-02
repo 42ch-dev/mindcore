@@ -817,6 +817,98 @@ async fn judgment_review_fast_path_handles_document_id_none_without_kind_field()
 }
 
 #[tokio::test]
+async fn ingest_step_judgment_review_judge_commits_without_deadlock() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.jrev", &[DOC_A]).await;
+    let handle = fixture.start("run.judge.jrev", &import).await;
+
+    // Drive with scripted answers until the run pauses at `IngestRole::Reviewer` (`document_id: None`).
+    let mut step = ok(handle.ingest_step("run.judge.jrev").await);
+    loop {
+        match step {
+            IngestStep::Needs(ref req)
+                if req.role == IngestRole::Reviewer && req.document_id.is_none() =>
+            {
+                break;
+            }
+            IngestStep::Needs(ref req) if req.role == IngestRole::Synthesis => {
+                let payload: Value =
+                    serde_json::from_str(&req.payload).expect("valid synthesis payload");
+                let item_id = payload["batch_items"][0]["id"]
+                    .as_str()
+                    .expect("settled batch item id");
+                let as_of = payload["batch_items"][0]["as_of"]
+                    .as_str()
+                    .expect("settled batch item as_of");
+                let reply = RoleReply::Output(json!({
+                    "judgments": [{
+                        "target": "pine cone yield",
+                        "statement": "The pine cone yield is good.",
+                        "as_of": as_of,
+                        "supersedes": null,
+                        "evidence": [item_id],
+                    }]
+                }));
+                step = ok(handle
+                    .ingest_answer("run.judge.jrev", &req.call_id, &reply)
+                    .await);
+            }
+            IngestStep::Needs(ref req) => {
+                let reply = scripted(req);
+                step = ok(handle
+                    .ingest_answer("run.judge.jrev", &req.call_id, &reply)
+                    .await);
+            }
+            IngestStep::Finished(status) => {
+                panic!("run finished before reaching judgment review: {status:?}");
+            }
+        }
+    }
+
+    // Attach `Judge` and complete the judgment-review step through `checkpoint_atomic_for_judge`.
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(json!({
+            "model": "jev-1.16.0-test",
+            "answers": {
+                mindcore_spi::INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": 0.94 },
+                mindcore_spi::INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": 0.04 },
+                mindcore_spi::INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": 0.02 },
+                mindcore_spi::INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                mindcore_spi::INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+            },
+            "usage": { "input_tokens": 55, "output_tokens": 11 }
+        })
+        .to_string())
+    }));
+    let judge_handle = handle.with_judge(judge);
+    let final_step = ok(judge_handle.ingest_step("run.judge.jrev").await);
+    assert!(
+        matches!(final_step, IngestStep::Finished(_)),
+        "judgment review Judge fast-path should commit without deadlock and finish run, got {final_step:?}"
+    );
+    let batch_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_batches WHERE space_id = ? AND run_id = 'run.judge.jrev'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count ingest_batches");
+    assert!(
+        batch_count >= 2,
+        "expected synthesis + judgment review batch rows"
+    );
+    let prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision' AND idempotency_key = 'run.judge.jrev'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count provenance rows");
+    assert!(prov_count >= 1, "expected judgment review provenance row");
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;

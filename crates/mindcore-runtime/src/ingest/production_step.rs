@@ -916,77 +916,53 @@ impl<'a> Session<'a> {
 
     /// Atomically verify space freeze, live write grant, and subject fence inside
     /// a `BEGIN IMMEDIATE` write transaction before committing a Judge-served checkpoint.
+    ///
+    /// All read-only validation and batch/claim loading executes BEFORE acquiring the
+    /// single SQLite connection lease so no nested acquire can self-deadlock.
     pub(super) async fn checkpoint_atomic_for_judge(
         &mut self,
         request: &RoleRequest,
         value: &Value,
     ) -> Result<(), SpokeReject> {
-        let (space, requester, run_id) = self.key_parts();
-        let subject_id = self.run.manifest.subject_id.clone();
-        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
-            internal_reject(format!("checkpoint transaction could not acquire: {error}"))
-        })?;
-        let mut transaction =
-            mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
-                .await
-                .map_err(|error| {
-                    internal_reject(format!("checkpoint transaction could not begin: {error}"))
-                })?;
-        if let Err(reject) =
-            verify_ingest_judge_write_admission(&mut transaction, &space, &requester, &subject_id)
-                .await
-        {
-            let _ = transaction.rollback().await;
-            return Err(reject);
+        enum PreparedCheckpoint {
+            Access {
+                document_id: String,
+                encoded: String,
+                digest: String,
+            },
+            DocumentReview {
+                chunk_id: String,
+                output: String,
+                digest: String,
+            },
+            JudgmentReview {
+                review_ord: u32,
+                input_digest: String,
+                output: String,
+                digest: String,
+            },
+            Fallback,
         }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        let outcome: Result<(), SpokeReject> = match request.role {
+
+        let prepared = match request.role {
             IngestRole::Access => {
                 let document = self.document_of(request)?;
-                let plan = &self.documents[document];
-                let _record = match validate_access_output(value, &plan.bytes) {
-                    SpokeResult::Ok(record) => record,
-                    SpokeResult::Reject(reject) => {
-                        let _ = transaction.rollback().await;
-                        self.failed(request, "invalid access reply").await?;
-                        return Err(reject);
-                    }
+                let (document_id, bytes) = {
+                    let plan = &self.documents[document];
+                    (plan.document_id.clone(), plan.bytes.clone())
                 };
+                if let SpokeResult::Reject(reject) = validate_access_output(value, &bytes) {
+                    self.failed(request, "invalid access reply").await?;
+                    return Err(reject);
+                }
                 let encoded = serde_json::to_string(value)
                     .map_err(|_| internal_reject("the access decision is not representable"))?;
                 let digest = lift(jcs_sha256_hex(value))?;
-                let written = sqlx::query(
-                    "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
-                     WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
-                       AND access_json IS NULL AND access_digest IS NULL \
-                       AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
-                                      WHERE space_id = ? AND requester = ? AND run_id = ? \
-                                        AND document_id = ?)",
-                )
-                .bind(&encoded)
-                .bind(&digest)
-                .bind(&now)
-                .bind(&space)
-                .bind(&requester)
-                .bind(&run_id)
-                .bind(&plan.document_id)
-                .bind(&space)
-                .bind(&requester)
-                .bind(&run_id)
-                .bind(&plan.document_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(|error| {
-                    internal_reject(format!("access checkpoint write failed: {error}"))
-                })?;
-                if written.rows_affected() != 1 {
-                    return Err(SpokeReject {
-                        code: SpokeRejectCode::IdempotencyConflict,
-                        message: "the document's access reply is already journaled".to_owned(),
-                        details: None,
-                    });
+                PreparedCheckpoint::Access {
+                    document_id,
+                    encoded,
+                    digest,
                 }
-                Ok(())
             }
             IngestRole::Reviewer if request.document_id.is_some() => {
                 let (document, index) = self.chunk_of(request)?;
@@ -1004,33 +980,11 @@ impl<'a> Session<'a> {
                     .map_err(|_| internal_reject("the reviewer reply is not representable"))?;
                 let digest = lift(jcs_sha256_hex(value))?;
                 let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
-                let written = sqlx::query(
-                    "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
-                     state = ?, reason = NULL, updated_at = ? \
-                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
-                       AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
-                )
-                .bind(&output)
-                .bind(&digest)
-                .bind(mindcore_sqlite::ingest::STATE_REVIEWING)
-                .bind(&now)
-                .bind(&space)
-                .bind(&requester)
-                .bind(&run_id)
-                .bind(&chunk_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(|error| {
-                    internal_reject(format!("reviewer checkpoint write failed: {error}"))
-                })?;
-                if written.rows_affected() != 1 {
-                    return Err(SpokeReject {
-                        code: SpokeRejectCode::IdempotencyConflict,
-                        message: "the chunk's reviewer reply is already journaled".to_owned(),
-                        details: None,
-                    });
+                PreparedCheckpoint::DocumentReview {
+                    chunk_id,
+                    output,
+                    digest,
                 }
-                Ok(())
             }
             IngestRole::Reviewer => {
                 // Judgment review leg (`document_id: None`, `reviewer_schema_for(false)`).
@@ -1058,6 +1012,119 @@ impl<'a> Session<'a> {
                 let output = serde_json::to_string(value)
                     .map_err(|_| internal_reject("the judgment review is not representable"))?;
                 let digest = lift(jcs_sha256_hex(value))?;
+                PreparedCheckpoint::JudgmentReview {
+                    review_ord,
+                    input_digest,
+                    output,
+                    digest,
+                }
+            }
+            _ => PreparedCheckpoint::Fallback,
+        };
+
+        if matches!(prepared, PreparedCheckpoint::Fallback) {
+            return self.checkpoint(request, value).await;
+        }
+
+        let (space, requester, run_id) = self.key_parts();
+        let subject_id = self.run.manifest.subject_id.clone();
+        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
+            internal_reject(format!("checkpoint transaction could not acquire: {error}"))
+        })?;
+        let mut transaction =
+            mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("checkpoint transaction could not begin: {error}"))
+                })?;
+        if let Err(reject) =
+            verify_ingest_judge_write_admission(&mut transaction, &space, &requester, &subject_id)
+                .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(reject);
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let outcome: Result<(), SpokeReject> = match prepared {
+            PreparedCheckpoint::Access {
+                document_id,
+                encoded,
+                digest,
+            } => {
+                let written = sqlx::query(
+                    "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                       AND access_json IS NULL AND access_digest IS NULL \
+                       AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                                      WHERE space_id = ? AND requester = ? AND run_id = ? \
+                                        AND document_id = ?)",
+                )
+                .bind(&encoded)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&document_id)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&document_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("access checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the document's access reply is already journaled".to_owned(),
+                        details: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PreparedCheckpoint::DocumentReview {
+                chunk_id,
+                output,
+                digest,
+            } => {
+                let written = sqlx::query(
+                    "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
+                     state = ?, reason = NULL, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+                       AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
+                )
+                .bind(&output)
+                .bind(&digest)
+                .bind(mindcore_sqlite::ingest::STATE_REVIEWING)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&chunk_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("reviewer checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the chunk's reviewer reply is already journaled".to_owned(),
+                        details: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PreparedCheckpoint::JudgmentReview {
+                review_ord,
+                input_digest,
+                output,
+                digest,
+            } => {
                 let written = sqlx::query(
                     "INSERT INTO ingest_batches \
                      (space_id, requester, run_id, ordinal, input_digest, output_json, output_digest, \
@@ -1084,18 +1151,16 @@ impl<'a> Session<'a> {
                     internal_reject(format!("judgment review checkpoint write failed: {error}"))
                 })?;
                 if written.rows_affected() != 1 {
-                    return Err(SpokeReject {
+                    Err(SpokeReject {
                         code: SpokeRejectCode::IdempotencyConflict,
                         message: "the judgment review is already journaled".to_owned(),
                         details: None,
-                    });
+                    })
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
-            _ => {
-                let _ = transaction.rollback().await;
-                return self.checkpoint(request, value).await;
-            }
+            PreparedCheckpoint::Fallback => unreachable!("handled before acquiring lease"),
         };
         if let Err(reject) = outcome {
             let _ = transaction.rollback().await;
