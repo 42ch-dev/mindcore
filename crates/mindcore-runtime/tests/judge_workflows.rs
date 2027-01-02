@@ -415,6 +415,19 @@ async fn consolidate_judge_short_circuits_no_change_without_reasoner() {
         "consolidate",
     );
     assert_eq!(report.items, vec![ConsolidateItemOutcome::NoChange]);
+    let prov_row: String = sqlx::query_scalar(
+        "SELECT result_json FROM memory_journal WHERE op = 'mindcore.judge.decision'",
+    )
+    .fetch_one(&mut *store.connection().acquire().await.unwrap())
+    .await
+    .unwrap();
+    let prov: Value = serde_json::from_str(&prov_row).unwrap();
+    assert_eq!(prov["model"], "jev-1.16.0-test");
+    assert!(prov["contract_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
+    assert_eq!(prov["route"], "judge_consolidate_no_change");
+    assert_eq!(prov["escalated"], false);
     store.close().await;
 }
 
@@ -444,6 +457,41 @@ async fn p2_settlement_chain_enforces_human_review_policy_and_domain_lens_for_ju
     let text = "the warehouse uses badge entry";
     let content = json!({ "text": text });
     let ext = json!({ "mindcore": { "source_id": "s1", "quote_span": { "start": 0, "end": text.len() } } });
+
+    // BoundedAutoPolicy must auto-settle a Judge-direct promote (contrasting with HumanReviewPolicy).
+    let dir_auto = tempfile::TempDir::new().unwrap();
+    let judge_auto = absorb_judge(
+        Arc::new(AtomicUsize::new(0)),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let (store_auto, mind_auto) = setup_mind(
+        &dir_auto,
+        MindProviders {
+            judge: Some(judge_auto),
+            policy_hook: Some(Arc::new(mindcore_runtime::BoundedAutoPolicy)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let auto_outcomes = ok(
+        mind_auto
+            .absorb(&capture_for(text, "cap-bounded-auto", &content, &ext))
+            .await,
+        "absorb under BoundedAutoPolicy",
+    );
+    assert!(matches!(
+        auto_outcomes.as_slice(),
+        [AbsorbCandidateOutcome::Settled { .. }]
+    ));
+    store_auto.close().await;
 
     // HumanReviewPolicy must hold a Judge-direct promote as Pending.
     let dir = tempfile::TempDir::new().unwrap();

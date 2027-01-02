@@ -358,10 +358,13 @@ impl Mind {
             let IngestStep::Needs(ref request) = step else {
                 return SpokeResult::Ok(step);
             };
-            let auto_value = match request.role {
+            let auto_result: Option<(Value, Vec<mindcore_spi::JudgeProvenance>)> = match request
+                .role
+            {
                 IngestRole::Access => {
                     match try_judge_ingest_access(judge.as_ref(), &request.payload).await {
-                        Ok(value) => value,
+                        Ok(Some((value, prov))) => Some((value, vec![prov])),
+                        Ok(None) => None,
                         Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
                     }
                 }
@@ -373,17 +376,35 @@ impl Mind {
                     )
                     .await
                     {
-                        Ok(value) => value,
+                        Ok(res) => res,
                         Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
                     }
                 }
                 _ => None,
             };
-            let Some(value) = auto_value else {
+            let Some((value, provenances)) = auto_result else {
                 return SpokeResult::Ok(step);
             };
-            if let Err(reject) = session.checkpoint(request, &value).await {
+            // Atomic TOCTOU-safe checkpoint: re-verifies space freeze + live grant + subject fence
+            // inside `BEGIN IMMEDIATE` before writing any `ingest_chunks` state.
+            if let Err(reject) = session.checkpoint_atomic_for_judge(request, &value).await {
                 return SpokeResult::Reject(reject);
+            }
+            let target_id = session.judge_target_id(request);
+            for prov in &provenances {
+                if let Err(error) = crate::ingest::record_ingest_judge_provenance(
+                    &session.authority.connection,
+                    &session.space_id,
+                    &session.run.manifest.subject_id,
+                    &session.requester,
+                    &session.run.run_id,
+                    &target_id,
+                    prov,
+                )
+                .await
+                {
+                    return SpokeResult::Reject(crate::workflow_reject(error));
+                }
             }
         }
     }
@@ -853,7 +874,171 @@ impl<'a> Session<'a> {
 
     /// The space's live freeze state: a frozen Mind accepts no journal write from this session.
     pub(super) async fn require_writable(&self) -> Result<(), SpokeReject> {
-        lift(super::production::production_open(&self.authority, &self.space_id).await)
+        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
+            internal_reject(format!("the space state read could not begin: {error}"))
+        })?;
+        let mut transaction = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|error| {
+                internal_reject(format!("the space state read could not begin: {error}"))
+            })?;
+        let check = verify_ingest_write_admission(
+            &mut transaction,
+            &self.space_id,
+            &self.requester,
+            &self.run.manifest.subject_id,
+        )
+        .await;
+        let _ = transaction.rollback().await;
+        check
+    }
+
+    pub(super) fn judge_target_id(&self, request: &RoleRequest) -> String {
+        if let Ok((doc, idx)) = self.chunk_of(request) {
+            return self.documents[doc].chunks[idx].chunk_id.clone();
+        }
+        if let Ok(doc) = self.document_of(request) {
+            if let Some(first) = self.documents[doc].chunks.first() {
+                return first.chunk_id.clone();
+            }
+            return self.documents[doc].document_id.clone();
+        }
+        request.call_id.clone()
+    }
+
+    /// Atomically verify space freeze, live write grant, and subject fence inside
+    /// a `BEGIN IMMEDIATE` write transaction before committing a Judge-served checkpoint.
+    pub(super) async fn checkpoint_atomic_for_judge(
+        &mut self,
+        request: &RoleRequest,
+        value: &Value,
+    ) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        let subject_id = self.run.manifest.subject_id.clone();
+        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
+            internal_reject(format!("checkpoint transaction could not acquire: {error}"))
+        })?;
+        let mut transaction =
+            mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("checkpoint transaction could not begin: {error}"))
+                })?;
+        if let Err(reject) =
+            verify_ingest_write_admission(&mut transaction, &space, &requester, &subject_id).await
+        {
+            let _ = transaction.rollback().await;
+            return Err(reject);
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let outcome: Result<(), SpokeReject> = match request.role {
+            IngestRole::Access => {
+                let document = self.document_of(request)?;
+                let plan = &self.documents[document];
+                let _record = match validate_access_output(value, &plan.bytes) {
+                    SpokeResult::Ok(record) => record,
+                    SpokeResult::Reject(reject) => {
+                        let _ = transaction.rollback().await;
+                        self.failed(request, "invalid access reply").await?;
+                        return Err(reject);
+                    }
+                };
+                let encoded = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the access decision is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                sqlx::query(
+                    "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                       AND access_json IS NULL AND access_digest IS NULL \
+                       AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                                      WHERE space_id = ? AND requester = ? AND run_id = ? \
+                                        AND document_id = ?)",
+                )
+                .bind(&encoded)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&plan.document_id)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&plan.document_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("access checkpoint write failed: {error}"))
+                })?;
+                Ok(())
+            }
+            IngestRole::Reviewer if request.document_id.is_some() => {
+                let (document, index) = self.chunk_of(request)?;
+                let access = match self.access_record(&self.documents[document])? {
+                    Some(access) => access,
+                    None => {
+                        return Err(internal_reject(
+                            "a chunk answer arrived before its document's receipt",
+                        ))
+                    }
+                };
+                let claims = self.stored_claims(document, index, &access).await?;
+                lift(validate_claim_review(value, &claims))?;
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the reviewer reply is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
+                sqlx::query(
+                    "UPDATE ingest_chunks SET reviewer_output = ?, reviewer_digest = ?, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+                )
+                .bind(&output)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&chunk_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("reviewer checkpoint write failed: {error}"))
+                })?;
+                Ok(())
+            }
+            _ => {
+                let _ = transaction.rollback().await;
+                return self.checkpoint(request, value).await;
+            }
+        };
+        if let Err(reject) = outcome {
+            let _ = transaction.rollback().await;
+            return Err(reject);
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| internal_reject(format!("checkpoint commit failed: {error}")))?;
+        drop(lease);
+        match request.role {
+            IngestRole::Access => {
+                self.reload_access().await?;
+                let document = self.document_of(request)?;
+                let chunks = self.documents[document].chunks.clone();
+                for chunk in chunks {
+                    if chunk.state == STATE_FAILED && !self.checkpoint_exists(&chunk, false) {
+                        self.set_state(&chunk, journal::STATE_DECLARED, None)
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            IngestRole::Reviewer => {
+                self.reload_checkpoints().await?;
+                self.reload_chunks().await
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether one chunk has no work left: nothing to infer, or every claim settled and no
@@ -1698,7 +1883,7 @@ impl<'a> Session<'a> {
 async fn try_judge_ingest_access(
     judge: &dyn mindcore_spi::Judge,
     payload: &str,
-) -> Result<Option<Value>, mindcore_spi::SpiError> {
+) -> Result<Option<(Value, mindcore_spi::JudgeProvenance)>, mindcore_spi::SpiError> {
     let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
         return Ok(None);
     };
@@ -1722,13 +1907,92 @@ async fn try_judge_ingest_access(
         &response,
         &mindcore_spi::JudgeThresholds::default(),
     )? {
-        mindcore_spi::IngestAccessJudgeOutcome::NoneShortCircuit => Ok(Some(json!({
-            "access": "none",
-            "anchors": [],
-            "date_quote": null,
-        }))),
+        mindcore_spi::IngestAccessJudgeOutcome::NoneShortCircuit => {
+            let provenance = mindcore_spi::JudgeProvenance::from_response(
+                &criteria,
+                &response,
+                "judge_ingest_access_none",
+                false,
+                None,
+            );
+            Ok(Some((
+                json!({
+                    "access": "none",
+                    "anchors": [],
+                    "date_quote": null,
+                }),
+                provenance,
+            )))
+        }
         mindcore_spi::IngestAccessJudgeOutcome::EscalateToReasoner { .. } => Ok(None),
     }
+}
+
+/// Verify space freeze, live write grant, and unfenced subject inside an active transaction.
+async fn verify_ingest_write_admission(
+    transaction: &mut mindcore_sqlite::TransactionGuard<'_>,
+    space_id: &str,
+    requester: &str,
+    subject_id: &str,
+) -> Result<(), SpokeReject> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM memory_spaces WHERE space_id = ?1")
+            .bind(space_id)
+            .fetch_optional(&mut ***transaction)
+            .await
+            .map_err(|error| internal_reject(format!("space state read failed: {error}")))?;
+    match status.as_deref() {
+        Some("frozen") => {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::SpaceFrozen,
+                message: format!(
+                    "space {space_id} is frozen; a perspective run writes only on a writable Mind"
+                ),
+                details: None,
+            });
+        }
+        Some(_) => {}
+        None => return Err(internal_reject("the Mind's space could not be read")),
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let live_grant: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM memory_grants \
+         WHERE space_id = ?1 AND principal_id = ?2 \
+           AND revoked_at IS NULL \
+           AND (expires_at IS NULL OR expires_at > ?3) \
+         LIMIT 1",
+    )
+    .bind(space_id)
+    .bind(requester)
+    .bind(&now)
+    .fetch_optional(&mut ***transaction)
+    .await
+    .map_err(|error| internal_reject(format!("grant admission read failed: {error}")))?;
+    if live_grant.is_none() {
+        return Err(SpokeReject {
+            code: SpokeRejectCode::NotAuthorized,
+            message: format!("principal {requester} holds no live grant in space {space_id}"),
+            details: None,
+        });
+    }
+    if !subject_id.is_empty() {
+        let subject_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM memory_subjects WHERE space_id = ?1 AND subject_id = ?2",
+        )
+        .bind(space_id)
+        .bind(subject_id)
+        .fetch_optional(&mut ***transaction)
+        .await
+        .map_err(|error| internal_reject(format!("subject fence read failed: {error}")))?;
+        if matches!(subject_status.as_deref(), Some("fenced")) {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: format!("subject {subject_id} is fenced in space {space_id}"),
+                details: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1810,15 +2074,16 @@ mod judge_fast_path_tests {
         })
         .to_string();
 
-        let accept =
+        let (accept, accept_prov) =
             crate::ingest::try_judge_ingest_review(&review_judge(0.95, 0.05, 0.02), &payload, true)
                 .await
                 .unwrap()
                 .expect("accept fast-path");
         assert_eq!(accept["decisions"][0]["action"], "accept");
         assert!(accept["decisions"][0].get("kind").is_some());
+        assert_eq!(accept_prov[0].route, "judge_ingest_review_accept");
 
-        let reject = crate::ingest::try_judge_ingest_review(
+        let (reject, reject_prov) = crate::ingest::try_judge_ingest_review(
             &review_judge(0.05, 0.05, 0.02),
             &payload,
             false,
@@ -1828,6 +2093,7 @@ mod judge_fast_path_tests {
         .expect("reject fast-path");
         assert_eq!(reject["decisions"][0]["action"], "reject");
         assert!(reject["decisions"][0].get("kind").is_none());
+        assert_eq!(reject_prov[0].route, "judge_ingest_review_reject");
 
         let revise =
             crate::ingest::try_judge_ingest_review(&review_judge(0.65, 0.85, 0.02), &payload, true)
@@ -1853,14 +2119,16 @@ mod judge_fast_path_tests {
         })
         .to_string();
 
-        let none_reply = try_judge_ingest_access(&access_judge("none", 0.92, 0.95), &payload)
-            .await
-            .unwrap()
-            .expect("none short-circuit");
+        let (none_reply, none_prov) =
+            try_judge_ingest_access(&access_judge("none", 0.92, 0.95), &payload)
+                .await
+                .unwrap()
+                .expect("none short-circuit");
         assert_eq!(
             none_reply,
             json!({ "access": "none", "anchors": [], "date_quote": null })
         );
+        assert_eq!(none_prov.route, "judge_ingest_access_none");
 
         let exp_reply = try_judge_ingest_access(&access_judge("experienced", 0.92, 0.95), &payload)
             .await

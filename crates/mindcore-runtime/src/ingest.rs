@@ -32,8 +32,8 @@ use mindcore_base::write_lint;
 use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
 use mindcore_spi::{
     compose_ingest_review_judge_criteria, evaluate_ingest_review_judge, validate_judge_response,
-    HostServices, IngestReviewJudgeOutcome, Judge, JudgeRequest, JudgeThresholds, PolicyDecision,
-    PolicyHook, Reasoner, SettlementDraft, SpiError,
+    HostServices, IngestReviewJudgeOutcome, Judge, JudgeProvenance, JudgeRequest, JudgeThresholds,
+    PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError,
 };
 use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
@@ -1468,6 +1468,7 @@ impl Mind {
             pending,
             Arc::clone(&providers.extractor.reasoner),
             None,
+            None,
             self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
@@ -1619,6 +1620,13 @@ impl Mind {
             pending,
             Arc::clone(&providers.reviewer.reasoner),
             self.judge(),
+            Some(IngestJudgeProvenanceCtx {
+                connection: connection.clone(),
+                space_id: space_id.to_owned(),
+                subject_id: manifest.subject_id.clone(),
+                requester: requester.to_owned(),
+                run_id: run_id.to_owned(),
+            }),
             self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
@@ -3297,6 +3305,15 @@ impl RoleCancellation {
 /// panic is caught at that boundary and answered as the phase's join failure. Dropping the phase
 /// raises its cancellation mark, and each call drops its future at its next poll instead of handing
 /// back a reply nobody reads.
+#[derive(Clone)]
+struct IngestJudgeProvenanceCtx {
+    connection: ConnectionHandle,
+    space_id: String,
+    subject_id: String,
+    requester: String,
+    run_id: String,
+}
+
 struct RoleCalls<'a> {
     bound: usize,
     role: Role,
@@ -3306,6 +3323,7 @@ struct RoleCalls<'a> {
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
     judge: Option<Arc<dyn Judge>>,
+    judge_prov: Option<IngestJudgeProvenanceCtx>,
     services: HostServices,
     replies: Arc<RoleReplies>,
     cancellation: Arc<RoleCancellation>,
@@ -3329,6 +3347,7 @@ impl<'a> RoleCalls<'a> {
         pending: Vec<RoleCall<'a>>,
         reasoner: Arc<dyn Reasoner>,
         judge: Option<Arc<dyn Judge>>,
+        judge_prov: Option<IngestJudgeProvenanceCtx>,
         services: HostServices,
     ) -> Self {
         Self {
@@ -3340,6 +3359,7 @@ impl<'a> RoleCalls<'a> {
             pending: pending.into_iter(),
             reasoner,
             judge,
+            judge_prov,
             services,
             replies: Arc::new(RoleReplies::default()),
             cancellation: Arc::new(RoleCancellation::default()),
@@ -3374,9 +3394,11 @@ impl<'a> RoleCalls<'a> {
                 }
             };
             let ordinal = chunk.ordinal;
+            let chunk_id = chunk.chunk_id.clone();
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
             let judge = self.judge.clone();
+            let judge_prov = self.judge_prov.clone();
             let services = self.services.clone();
             let replies = Arc::clone(&self.replies);
             let cancellation = Arc::clone(&self.cancellation);
@@ -3391,6 +3413,8 @@ impl<'a> RoleCalls<'a> {
                             role,
                             &reasoner,
                             judge,
+                            judge_prov,
+                            &chunk_id,
                             payload,
                             ordinal,
                             claims,
@@ -3480,17 +3504,85 @@ fn drive_role_call(
         .map_err(|_| ())
 }
 
+/// Persist zero-migration `OD-005` judge provenance for an `ingest` decision inside
+/// `memory_journal` (`op = "mindcore.judge.decision"`, `receipt_id = "jdg_<blake3 24hex>"`).
+pub(crate) async fn record_ingest_judge_provenance(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    subject_id: &str,
+    requester: &str,
+    run_id: &str,
+    target_id: &str,
+    provenance: &JudgeProvenance,
+) -> Result<(), SpiError> {
+    let space = SpaceId::new(space_id.to_owned());
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let digest = blake3::hash(
+        format!(
+            "{space_id}:{subject_id}:{run_id}:{target_id}:{}:{}",
+            provenance.model, provenance.route
+        )
+        .as_bytes(),
+    )
+    .to_hex();
+    let receipt_id = format!("jdg_{}", &digest.as_str()[..24]);
+    let mut result = serde_json::to_value(provenance)
+        .map_err(|error| SpiError::InvalidInput(format!("judge provenance encode: {error}")))?;
+    if let Some(object) = result.as_object_mut() {
+        object.insert("target_id".to_string(), json!(target_id));
+    }
+    let mut lease = connection
+        .acquire()
+        .await
+        .map_err(|_| SpiError::JudgeFailed("storage unavailable for judge provenance".into()))?;
+    let mut transaction = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| {
+            SpiError::JudgeFailed(format!("judge provenance transaction failed: {error}"))
+        })?;
+    let existing = SqliteMemoryRepository
+        .journal_intent(&mut transaction, &space, &receipt_id)
+        .await
+        .map_err(|error| SpiError::JudgeFailed(format!("judge provenance read failed: {error}")))?;
+    if existing.is_none() {
+        let marker = mindcore_base::ir::MemoryJournalRow {
+            seq: 0,
+            receipt_id,
+            space_id: space,
+            subject_id: mindcore_base::ids::SubjectId::new(subject_id.to_owned()),
+            requester: CallerId::new(requester.to_owned()),
+            operation: "mindcore.judge.decision".to_string(),
+            idempotency_key: Some(run_id.to_owned()),
+            state: "applied".to_string(),
+            targets: Vec::new(),
+            result: Some(result),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        SqliteMemoryRepository
+            .insert_journal_intent(&mut transaction, &marker)
+            .await
+            .map_err(|error| {
+                SpiError::JudgeFailed(format!("judge provenance insert failed: {error}"))
+            })?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| SpiError::JudgeFailed(format!("judge provenance commit failed: {error}")))
+}
+
 /// Evaluate each extracted claim in an `IngestReview` payload with `judge`.
 ///
-/// Returns `Ok(Some(value))` when every claim resolves to a high-certainty
-/// `accept` or `reject` decision without redlines or revision requests;
-/// returns `Ok(None)` when any claim must escalate to `Reasoner`; propagates
-/// any `SpiError` unchanged (never coerces errors to `reject` or `accept`).
+/// Returns `Ok(Some((value, provenances)))` when every claim resolves to a
+/// high-certainty `accept` or `reject` decision without redlines or revision
+/// requests; returns `Ok(None)` when any claim must escalate to `Reasoner`;
+/// propagates any `SpiError` unchanged (never coerces errors to `reject` or `accept`).
 pub(crate) async fn try_judge_ingest_review(
     judge: &dyn Judge,
     payload: &str,
     include_kind_field: bool,
-) -> Result<Option<Value>, SpiError> {
+) -> Result<Option<(Value, Vec<JudgeProvenance>)>, SpiError> {
     let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
         return Ok(None);
     };
@@ -3506,6 +3598,7 @@ pub(crate) async fn try_judge_ingest_review(
     let criteria = compose_ingest_review_judge_criteria()?;
     let thresholds = JudgeThresholds::default();
     let mut decisions = Vec::with_capacity(claims.len());
+    let mut provenances = Vec::with_capacity(claims.len());
     for claim in claims {
         let Some(index) = claim.get("index").and_then(Value::as_u64) else {
             return Ok(None);
@@ -3521,12 +3614,19 @@ pub(crate) async fn try_judge_ingest_review(
         };
         let response = judge.evaluate(&request).await?;
         validate_judge_response(&request, &response)?;
-        let (action, reason) =
+        let (action, reason, route) =
             match evaluate_ingest_review_judge(&criteria, &response, &thresholds)? {
-                IngestReviewJudgeOutcome::Accept { reason } => ("accept", reason),
-                IngestReviewJudgeOutcome::Reject { reason } => ("reject", reason),
+                IngestReviewJudgeOutcome::Accept { reason } => {
+                    ("accept", reason, "judge_ingest_review_accept")
+                }
+                IngestReviewJudgeOutcome::Reject { reason } => {
+                    ("reject", reason, "judge_ingest_review_reject")
+                }
                 IngestReviewJudgeOutcome::EscalateToReasoner { .. } => return Ok(None),
             };
+        provenances.push(JudgeProvenance::from_response(
+            &criteria, &response, route, false, None,
+        ));
         let mut entry = serde_json::Map::new();
         entry.insert("index".to_owned(), json!(index));
         entry.insert("action".to_owned(), json!(action));
@@ -3537,7 +3637,7 @@ pub(crate) async fn try_judge_ingest_review(
         entry.insert("content".to_owned(), Value::Null);
         decisions.push(Value::Object(entry));
     }
-    Ok(Some(json!({ "decisions": decisions })))
+    Ok(Some((json!({ "decisions": decisions }), provenances)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3546,6 +3646,8 @@ fn drive_role_call_with_judge(
     role: Role,
     reasoner: &Arc<dyn Reasoner>,
     judge: &Arc<dyn Judge>,
+    judge_prov: Option<IngestJudgeProvenanceCtx>,
+    chunk_id: &str,
     payload: String,
     ordinal: u32,
     claims: Vec<ValidatedClaim>,
@@ -3567,9 +3669,29 @@ fn drive_role_call_with_judge(
     }
     let reasoner = Arc::clone(reasoner);
     let judge = Arc::clone(judge);
+    let chunk_id = chunk_id.to_owned();
     let work = async move {
         let reply = match try_judge_ingest_review(judge.as_ref(), &payload, false).await {
-            Ok(Some(value)) => Ok(value),
+            Ok(Some((value, provenances))) => {
+                if let Some(ctx) = judge_prov {
+                    for prov in &provenances {
+                        if let Err(err) = record_ingest_judge_provenance(
+                            &ctx.connection,
+                            &ctx.space_id,
+                            &ctx.subject_id,
+                            &ctx.requester,
+                            &ctx.run_id,
+                            &chunk_id,
+                            prov,
+                        )
+                        .await
+                        {
+                            return (ordinal, claims, Err(err));
+                        }
+                    }
+                }
+                Ok(value)
+            }
             Ok(None) => {
                 let request = methodology::review_request(&payload);
                 reasoner.reason_structured(request).await

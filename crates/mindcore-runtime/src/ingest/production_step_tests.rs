@@ -509,6 +509,109 @@ async fn frozen_space_blocks_ingest_step_judge_with_zero_calls_and_zero_writes()
     );
 }
 
+fn access_none_judge_json() -> String {
+    let conf = mindcore_spi::choice_confidence(0.95, 5);
+    json!({
+        "model": "jev-1.16.0-test",
+        "answers": {
+            mindcore_spi::INGEST_ACCESS_Q_KIND: {
+                "type": "choice",
+                "choice": "none",
+                "confidence": conf,
+                "probabilities": {
+                    "experienced": 0.0125,
+                    "learned": 0.0125,
+                    "receipt": 0.0125,
+                    "own_record": 0.0125,
+                    "none": 0.95
+                }
+            },
+            mindcore_spi::INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": 0.96 },
+            mindcore_spi::INGEST_ACCESS_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+            mindcore_spi::INGEST_ACCESS_L2_AMBIGUITY_REDLINE: { "type": "noul", "noul": 0.01 }
+        },
+        "usage": { "input_tokens": 64, "output_tokens": 12 }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn active_space_ingest_step_judge_records_journal_provenance() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.prov", &[DOC_A]).await;
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(access_none_judge_json())
+    }));
+    let handle = fixture
+        .start("run.judge.prov", &import)
+        .await
+        .with_judge(judge);
+
+    let step = ok(handle.ingest_step("run.judge.prov").await);
+    assert!(
+        matches!(step, IngestStep::Needs(ref req) if req.role == IngestRole::Synthesis),
+        "expected access:none short-circuit to advance past Access/Extractor/Reviewer to Synthesis, got {step:?}"
+    );
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT op, result_json FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read judge provenance");
+    assert_eq!(rows.len(), 1, "expected one ingest judge provenance row");
+    let prov: Value = serde_json::from_str(&rows[0].1).expect("valid provenance json");
+    assert_eq!(prov["model"], "jev-1.16.0-test");
+    assert!(prov["contract_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
+    assert_eq!(prov["usage"]["input_tokens"], 64);
+    assert_eq!(prov["usage"]["output_tokens"], 12);
+    assert_eq!(prov["escalated"], false);
+    assert_eq!(prov["route"], "judge_ingest_access_none");
+    assert!(prov["target_id"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[tokio::test]
+async fn revoking_grant_during_judge_call_fails_closed_with_zero_checkpoint_writes() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.toctou", &[DOC_A]).await;
+    let conn = fixture.store.connection().clone();
+    let space_id = fixture.mind.clone();
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let conn = conn.clone();
+        let space_id = space_id.clone();
+        async move {
+            sqlx::query(
+                "UPDATE memory_grants SET revoked_at = '2026-12-01T00:00:00Z' WHERE space_id = ?",
+            )
+            .bind(&space_id)
+            .execute(&mut *conn.acquire().await.expect("conn"))
+            .await
+            .expect("revoke grant during async judge call");
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.toctou", &import)
+        .await
+        .with_judge(judge);
+    let refused_step = refused(handle.ingest_step("run.judge.toctou").await);
+    assert_eq!(refused_step.code, SpokeRejectCode::NotAuthorized);
+
+    let access_rows: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT access_json FROM ingest_chunks WHERE space_id = ?")
+            .bind(fixture.mind.as_str())
+            .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("read ingest_chunks");
+    assert!(
+        access_rows.iter().all(|(access,)| access.is_none()),
+        "revoking grant during Judge call must leave zero access checkpoints"
+    );
+}
+
 #[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
