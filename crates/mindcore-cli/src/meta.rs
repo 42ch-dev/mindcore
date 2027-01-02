@@ -97,6 +97,9 @@ pub const TOOL_DELIBERATE: &str = "mind_deliberate";
 /// Admin tool advertised only when the `embed` feature is compiled and an embedder is configured.
 pub const TOOL_REINDEX_VECTORS: &str = "mind_reindex_vectors";
 
+/// Capability addendum appended by `--skill` when a composed binary installs a `Judge`.
+pub const SKILL_JUDGE_MD: &str = "## Installed Capability: System One Judge\n\nThis composed binary installs a `Judge`. Non-generative judgment legs in `absorb`, `absorb-pending`, and `consolidate` route through the `Judge` first and escalate uncertain, redline, or generative legs to an installed `Reasoner` (or hold `Pending` / return `ReasonerUnavailable` when no `Reasoner` is installed). `Judge` failures return typed errors and never coerce to `\"no\"` or `drop`. Read paths remain strictly zero-`Judge`.\n";
+
 /// Capability addendum appended by `--skill` when a configured embedder enables vector reindex.
 pub const SKILL_EMBED_MD: &str = "## Vector Reindex (configured embedder)\n\n- `reindex` (admin-gated, requires `--allow-admin-writes`): embed and store vectors for document sections, knowledge entries, and memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`.\n- `mind_reindex_vectors` (admin-only MCP tool): same reindex operation over MCP.\n";
 

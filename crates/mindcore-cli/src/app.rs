@@ -39,7 +39,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
 use mindcore_runtime::ingest::IngestProviders;
 use mindcore_runtime::{
-    AdoptionRoute, BoundedAutoPolicy, DomainLens, Embedder, HostServices, HumanReviewPolicy,
+    AdoptionRoute, BoundedAutoPolicy, DomainLens, Embedder, HostServices, HumanReviewPolicy, Judge,
     MindProviders, PolicyHook, PromptExtension, Reasoner,
 };
 use serde_json::Value;
@@ -49,9 +49,9 @@ use crate::context::RuntimeComposition;
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
 use crate::meta::{
-    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
-    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_CONSOLIDATE, TOOL_DELIBERATE,
-    TOOL_REINDEX_VECTORS,
+    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_JUDGE_MD,
+    SKILL_MD, SKILL_REASONER_MD, TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_CONSOLIDATE,
+    TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
 };
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
@@ -139,6 +139,13 @@ impl MindcoreCliBuilder {
     /// Inject a `Reasoner` (unlocks `absorb` and, with the `deliberation` feature, `deliberate`).
     pub fn reasoner(mut self, reasoner: Arc<dyn Reasoner>) -> Self {
         self.runtime.providers.reasoner = Some(reasoner);
+        self
+    }
+
+    /// Inject a System One `Judge` (unlocks non-generative `absorb`, `absorb-pending`, and
+    /// `consolidate` judgment legs; `deliberate` stays `Reasoner`-gated).
+    pub fn judge(mut self, judge: Arc<dyn Judge>) -> Self {
+        self.runtime.providers.judge = Some(judge);
         self
     }
 
@@ -330,16 +337,21 @@ impl MindcoreApp {
         &self.mcp_command
     }
 
-    /// Whether a `Reasoner` is installed (advertises `absorb`/`absorb-pending`/`consolidate` and
-    /// MCP tools).
+    /// Whether a System One `Judge` is installed.
+    pub fn installed_judge(&self) -> bool {
+        self.runtime.providers.judge.is_some()
+    }
+
+    /// Whether a `Reasoner` or `Judge` is installed (advertises
+    /// `absorb`/`absorb-pending`/`consolidate` and their MCP tools).
     pub fn installed_absorb(&self) -> bool {
-        self.runtime.providers.reasoner.is_some()
+        self.runtime.providers.reasoner.is_some() || self.runtime.providers.judge.is_some()
     }
 
     /// Whether `deliberate` / `mind_deliberate` is installed (a `Reasoner` plus the `deliberation`
-    /// feature).
+    /// feature; never unlocked by `Judge` alone).
     pub fn installed_deliberate(&self) -> bool {
-        cfg!(feature = "deliberation") && self.installed_absorb()
+        cfg!(feature = "deliberation") && self.runtime.providers.reasoner.is_some()
     }
 
     pub fn custom_tools(&self) -> &[CustomTool] {
@@ -424,6 +436,9 @@ impl MindcoreApp {
         let mut sections = Vec::new();
         if self.installed_absorb() {
             sections.push(SKILL_REASONER_MD);
+        }
+        if self.installed_judge() {
+            sections.push(SKILL_JUDGE_MD);
         }
         if self.installed_deliberate() {
             sections.push(SKILL_DELIBERATION_MD);
