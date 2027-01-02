@@ -2734,3 +2734,124 @@ fn execute_mcp_short_circuits_before_probing_embed_endpoint() {
     );
     probe_guard.join().expect("probe guard thread");
 }
+
+struct StubJudge {
+    calls: AtomicUsize,
+}
+
+impl StubJudge {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl mindcore_runtime::Judge for StubJudge {
+    async fn evaluate(
+        &self,
+        _request: &mindcore_runtime::JudgeRequest,
+    ) -> Result<mindcore_runtime::JudgeResponse, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let value = json!({
+            "model": "jev-1.16.0-cli-stub",
+            "answers": {
+                mindcore_runtime::ABSORB_Q_LASTING_FACT: { "type": "noul", "noul": 0.96 },
+                mindcore_runtime::ABSORB_Q_NOISE: { "type": "noul", "noul": 0.02 },
+                mindcore_runtime::ABSORB_Q_MULTI_FACT: { "type": "noul", "noul": 0.02 },
+                mindcore_runtime::ABSORB_Q_DUPLICATE: { "type": "noul", "noul": 0.02 },
+                mindcore_runtime::ABSORB_Q_SUPERSEDES: { "type": "noul", "noul": 0.02 },
+                mindcore_runtime::ABSORB_Q_CONTRADICTS: { "type": "noul", "noul": 0.02 },
+                mindcore_runtime::ABSORB_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                mindcore_runtime::ABSORB_L2_SECRET_REDLINE: { "type": "noul", "noul": 0.01 },
+                mindcore_runtime::ABSORB_L2_CROSS_SCOPE_REDLINE: { "type": "noul", "noul": 0.01 },
+            },
+            "usage": { "input_tokens": 90, "output_tokens": 18 }
+        });
+        serde_json::from_value(value).map_err(|err| SpiError::InvalidJudgeOutput(err.to_string()))
+    }
+}
+
+#[test]
+fn judge_only_composition_exposes_absorb_and_consolidate_not_deliberate() {
+    let dir = TempDir::new().expect("tempdir");
+    let conn = conn_without_journal(dir.path(), false, ModeArg::Auto);
+    let _ = futures_executor::block_on(ops::init(
+        &conn,
+        &RuntimeComposition::default(),
+        InitParams {
+            display_name: Some("Judge CLI Mind"),
+            subject: SUBJECT,
+            mode: "auto",
+            server_name: "mindcore",
+            command: "mindcore",
+        },
+    ))
+    .expect("init");
+
+    let judge = StubJudge::new();
+    let app = MindcoreCliBuilder::new()
+        .judge(Arc::clone(&judge) as Arc<dyn mindcore_runtime::Judge>)
+        .build();
+
+    assert!(app.installed_judge());
+    assert!(app.installed_absorb());
+    assert!(
+        !app.installed_deliberate(),
+        "Judge alone must never unlock deliberate"
+    );
+
+    let skill = app.skill_text();
+    assert!(skill.contains(mindcore_cli::meta::SKILL_JUDGE_MD.trim_end()));
+    assert!(skill.contains(SKILL_REASONER_MD.trim_end()));
+
+    let registry = app.tool_registry();
+    let default_tools: Vec<&str> = registry
+        .iter()
+        .filter(|tool| !tool.admin_only)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(default_tools.contains(&"mind_absorb"));
+    assert!(default_tools.contains(&"mind_absorb_pending"));
+    assert!(default_tools.contains(&"mind_consolidate"));
+    assert!(!default_tools.contains(&"mind_deliberate"));
+
+    let out = app
+        .execute(
+            &conn,
+            absorb_command(
+                "cli-judge-absorb-1",
+                "CLI judge-only promotes a lasting fact",
+            ),
+        )
+        .expect("judge-only absorb succeeds");
+    assert_eq!(out["response"][0]["status"], "settled");
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 1);
+
+    // Ensure deliberate remains unavailable even when compiled with `deliberation`.
+    #[cfg(feature = "deliberation")]
+    {
+        let err = app
+            .execute(
+                &conn,
+                CliCommand::Deliberate {
+                    target_json: Some("{\"kind\":\"belief\"}".to_owned()),
+                    file: None,
+                    evidence_json: None,
+                    timeout_ms: None,
+                    idempotency_key: None,
+                },
+            )
+            .expect_err("judge alone must refuse deliberate");
+        assert_eq!(err.code, "CAPABILITY_UNAVAILABLE");
+    }
+
+    // Default bare app still reports installed_judge() == false.
+    let bare = MindcoreCliBuilder::new().build();
+    assert!(!bare.installed_judge());
+    assert!(!bare.installed_absorb());
+    assert!(!bare
+        .skill_text()
+        .contains(mindcore_cli::meta::SKILL_JUDGE_MD.trim_end()));
+}

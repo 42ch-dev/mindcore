@@ -1,7 +1,8 @@
 /// Embedded self-description returned verbatim by `mindcore --skill`.
 pub const SKILL_MD: &str = include_str!("../SKILL.md");
 
-/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner`.
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` or
+/// System One `Judge`.
 pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
 
 /// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` with the
@@ -88,14 +89,18 @@ pub const TOOL_ESCALATION_DISMISS: &str = "mind_escalation_dismiss";
 pub const TOOL_RETENTION_STATS: &str = "mind_retention_stats";
 pub const TOOL_RETENTION_COMPACT: &str = "mind_retention_compact";
 
-/// Capability-gated MCP tool names: advertised only when the composed binary installs the
-/// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
+/// Capability-gated MCP tool names: advertised when the composed binary installs the matching
+/// provider (`Reasoner` or System One `Judge` for absorb/consolidate; `mind_deliberate` requires a
+/// `Reasoner` plus the `deliberation` feature).
 pub const TOOL_ABSORB: &str = "mind_absorb";
 pub const TOOL_ABSORB_PENDING: &str = "mind_absorb_pending";
 pub const TOOL_CONSOLIDATE: &str = "mind_consolidate";
 pub const TOOL_DELIBERATE: &str = "mind_deliberate";
 /// Admin tool advertised only when the `embed` feature is compiled and an embedder is configured.
 pub const TOOL_REINDEX_VECTORS: &str = "mind_reindex_vectors";
+
+/// Capability addendum appended by `--skill` when a composed binary installs a `Judge`.
+pub const SKILL_JUDGE_MD: &str = "## Installed Capability: System One Judge\n\nThis composed binary installs a `Judge`. Non-generative judgment legs in `absorb`, `absorb-pending`, and `consolidate` route through the `Judge` first and escalate uncertain, redline, or generative legs to an installed `Reasoner` (or hold `Pending` / return `ReasonerUnavailable` when no `Reasoner` is installed). `Judge` failures return typed errors and never coerce to `\"no\"` or `drop`. Read paths remain strictly zero-`Judge`.\n";
 
 /// Capability addendum appended by `--skill` when a configured embedder enables vector reindex.
 pub const SKILL_EMBED_MD: &str = "## Vector Reindex (configured embedder)\n\n- `reindex` (admin-gated, requires `--allow-admin-writes`): embed and store vectors for document sections, knowledge entries, and memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`.\n- `mind_reindex_vectors` (admin-only MCP tool): same reindex operation over MCP.\n";

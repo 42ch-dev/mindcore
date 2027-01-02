@@ -247,7 +247,7 @@ Populate every field that `mindcore-runtime` cannot invent.
 | `adoption` | `Some(AdoptionRoute)` for the one shared source collection, or `None` | Describes the source only. See [Configure the adoption route](#configure-the-adoption-route). |
 | `principals` | Mapping from peer ID to `Principal` | Used for workflow tools and every composed operation. Never read from the wire. |
 | `principal_tenants` | Mapping from principal ID to tenant ID | History prune deduplication sees only Connect's retry key, which carries a principal and no session, so it selects the tenant from this map. No `Default` exists. Supply the same correspondence as `principals`. |
-| `providers` | Embedder, reasoner, policy hook, and domain lens | Injected into each workflow call. Absent embedder or reasoner degrades `recall_context` and `absorb`; `deliberate` is registered and advertised only when `reasoner` is `Some`. |
+| `providers` | Embedder, reasoner, judge, policy hook, and domain lens | Injected into each workflow call. Absent embedder or reasoner degrades `recall_context` and `absorb`; an optional `judge` accelerates non-generative write-workflow judgment legs while `deliberate` stays registered and advertised only when `reasoner` is `Some`. |
 | `tools` | Extra host tools | Runtime-reserved IDs are dropped: the workflow tools, `read_container_view`, the extension tools, and retired `tools.mindcore.adopt`. |
 
 There is no route map.

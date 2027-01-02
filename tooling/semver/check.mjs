@@ -29,6 +29,7 @@ export const PUBLISHABLE = [
   'mindcore-base',
   'mindcore-spi',
   'mindcore-embed',
+  'mindcore-judge',
   'mindcore-sqlite',
   'mindcore-runtime',
   'mindcore-nshm',

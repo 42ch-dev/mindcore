@@ -1,0 +1,38 @@
+[package]
+name = "mindcore-judge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Optional HTTP System One judge adapter for Mindcore runtime consumers"
+readme = "README.md"
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
+
+[features]
+default = ["http"]
+# Blocking System One HTTP client over ureq + rustls.
+http = ["dep:async-trait", "dep:mindcore-spi", "dep:serde_json", "dep:tokio", "dep:ureq"]
+
+[dependencies]
+mindcore-spi = { path = "../mindcore-spi", version = "0.7.1", default-features = false, optional = true }
+thiserror.workspace = true
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
+
+[[test]]
+name = "http_loopback"
+path = "tests/http_loopback.rs"
+required-features = ["http"]
+
+[dev-dependencies]
+mindcore-base = { path = "../mindcore-base", default-features = false }
+mindcore-runtime = { path = "../mindcore-runtime", default-features = false, features = ["spoke"] }
+mindcore-sqlite = { path = "../mindcore-sqlite", default-features = false }
+serde_json.workspace = true
+spoke-operations.workspace = true
+sqlx.workspace = true
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

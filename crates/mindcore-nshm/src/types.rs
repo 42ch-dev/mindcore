@@ -14,7 +14,8 @@ use mindcore_runtime::{
 };
 use mindcore_runtime::{DomainLens, PolicyHook, Reasoner};
 use mindcore_runtime::{
-    Embedder, HumanReviewPolicy, MindProviders, PromptModule, SpiError, compose_absorb_prompt,
+    Embedder, HumanReviewPolicy, Judge, MindProviders, PromptModule, SpiError,
+    compose_absorb_prompt,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
@@ -854,14 +855,23 @@ impl MindcoreClient {
     pub fn set_embedder(&mut self, embedder: Option<Arc<dyn Embedder>>) {
         self.providers.embedder = embedder;
     }
+
+    /// Installs the Rust System One judge that handles opened from now on evaluate write-workflow
+    /// judgment legs with.
+    ///
+    /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
+    /// capability absent and never invents one.
+    pub fn set_judge(&mut self, judge: Option<Arc<dyn Judge>>) {
+        self.providers.judge = judge;
+    }
 }
 
 impl MindcoreClient {
     /// Installs the Rust providers that handles opened from now on reason and decide with.
     ///
     /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
-    /// capability absent and never invents one. An embedder installed by `set_embedder` stays
-    /// installed.
+    /// capability absent and never invents one. An embedder installed by `set_embedder` and a
+    /// judge installed by `set_judge` stay installed.
     pub fn set_providers(
         &mut self,
         reasoner: Option<Arc<dyn Reasoner>>,

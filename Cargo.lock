@@ -3425,6 +3425,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindcore-judge"
+version = "0.7.1"
+dependencies = [
+ "async-trait",
+ "mindcore-base",
+ "mindcore-runtime",
+ "mindcore-spi",
+ "mindcore-sqlite",
+ "serde_json",
+ "spoke-operations",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "mindcore-nshm"
 version = "0.7.1"
 dependencies = [
