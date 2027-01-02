@@ -8,10 +8,12 @@ use async_trait::async_trait;
 use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    AbsorbCandidateOutcome, Capture, ConsolidateItemOutcome, ConsolidateRequest, ConsolidateTarget,
-    Judge, Mind, MindProviders, Reasoner, Recall, SpiError, StructuredReasonRequest,
-    SystemOneJsonJudge, ABSORB_Q_CONTRADICTS, ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT,
-    ABSORB_Q_MULTI_FACT, ABSORB_Q_NOISE, ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
+    AbsorbCandidateOutcome, Capture, CognitiveTaskKind, ConsolidateItemOutcome, ConsolidateRequest,
+    ConsolidateTarget, DomainLens, HumanReviewPolicy, Judge, LensOutput, Mind, MindProviders,
+    ProposalDraft, Reasoner, Recall, SpiError, StructuredReasonRequest, SystemOneJsonJudge,
+    ABSORB_L2_CROSS_SCOPE_REDLINE, ABSORB_L2_SECRET_REDLINE, ABSORB_Q_CONTRADICTS,
+    ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT, ABSORB_Q_MULTI_FACT, ABSORB_Q_NOISE,
+    ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES, CONSOLIDATE_L2_SPEC_ECHO_REDLINE,
     CONSOLIDATE_Q_CONTRADICTION, CONSOLIDATE_Q_DURABLE_PATTERN, CONSOLIDATE_Q_POLICY_REDLINE,
     CONSOLIDATE_Q_STALE_KNOWLEDGE,
 };
@@ -75,8 +77,7 @@ fn capture_for<'a>(text: &'a str, key: &'a str, content: &'a Value, ext: &'a Val
     }
 }
 
-fn absorb_judge(
-    calls: Arc<AtomicUsize>,
+struct AbsorbScores {
     lasting: f64,
     noise: f64,
     multi: f64,
@@ -84,9 +85,20 @@ fn absorb_judge(
     supersedes: f64,
     contradicts: f64,
     injection: f64,
-) -> Arc<dyn Judge> {
+}
+
+fn absorb_judge(calls: Arc<AtomicUsize>, scores: AbsorbScores) -> Arc<dyn Judge> {
     Arc::new(SystemOneJsonJudge::new(move |_| {
         let calls = Arc::clone(&calls);
+        let AbsorbScores {
+            lasting,
+            noise,
+            multi,
+            dup,
+            supersedes,
+            contradicts,
+            injection,
+        } = scores;
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({
@@ -99,6 +111,8 @@ fn absorb_judge(
                     ABSORB_Q_SUPERSEDES: { "type": "noul", "noul": supersedes },
                     ABSORB_Q_CONTRADICTS: { "type": "noul", "noul": contradicts },
                     ABSORB_Q_PROMPT_INJECTION: { "type": "noul", "noul": injection },
+                    ABSORB_L2_SECRET_REDLINE: { "type": "noul", "noul": 0.01 },
+                    ABSORB_L2_CROSS_SCOPE_REDLINE: { "type": "noul", "noul": 0.01 },
                 },
                 "usage": { "input_tokens": 100, "output_tokens": 20 }
             })
@@ -127,7 +141,18 @@ impl Reasoner for CountingReasoner {
 async fn absorb_judge_direct_promote_drop_and_provenance() {
     let dir = tempfile::TempDir::new().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let judge = absorb_judge(Arc::clone(&calls), 0.95, 0.02, 0.02, 0.02, 0.02, 0.01, 0.01);
+    let judge = absorb_judge(
+        Arc::clone(&calls),
+        AbsorbScores {
+            lasting: 0.95,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
     let reasoner_calls = Arc::new(AtomicUsize::new(0));
     let reasoner = Arc::new(CountingReasoner {
         calls: Arc::clone(&reasoner_calls),
@@ -155,16 +180,56 @@ async fn absorb_judge_direct_promote_drop_and_provenance() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(reasoner_calls.load(Ordering::SeqCst), 0);
 
-    // Zero-migration provenance recorded in memory_journal.
-    let prov_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM memory_journal WHERE op = 'mindcore.judge.decision'",
+    // Zero-migration provenance recorded in memory_journal with OD-005 fields.
+    let (receipt_id, prov_row): (String, String) = sqlx::query_as(
+        "SELECT receipt_id, result_json FROM memory_journal WHERE op = 'mindcore.judge.decision'",
     )
     .fetch_one(&mut *store.connection().acquire().await.unwrap())
     .await
     .unwrap();
-    assert_eq!(prov_count, 1);
+    let prov: Value = serde_json::from_str(&prov_row).unwrap();
+    assert_eq!(prov["model"], "jev-1.16.0-test");
+    assert!(prov["contract_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
+    assert_eq!(prov["usage"]["input_tokens"], 100);
+    assert_eq!(prov["usage"]["output_tokens"], 20);
+    assert_eq!(prov["escalated"], false);
+    assert_eq!(prov["route"], "judge_direct_promote");
 
-    // P3 read purity across recall, recall_context, search, cognition_read.
+    // Zero-migration provenance mirrored into `extensions_json` on candidate and promoted record.
+    let cand_ext_raw: String =
+        sqlx::query_scalar("SELECT extensions_json FROM memory_candidates WHERE candidate_id = ?1")
+            .bind(match outcomes.as_slice() {
+                [AbsorbCandidateOutcome::Settled { candidate_id, .. }] => candidate_id.as_str(),
+                other => panic!("expected settled outcome, got {other:?}"),
+            })
+            .fetch_one(&mut *store.connection().acquire().await.unwrap())
+            .await
+            .unwrap();
+    let cand_ext: Value = serde_json::from_str(&cand_ext_raw).unwrap();
+    assert_eq!(cand_ext["mindcore"]["judge"]["model"], "jev-1.16.0-test");
+    assert_eq!(
+        cand_ext["mindcore"]["judge"]["contract_digest"],
+        prov["contract_digest"]
+    );
+    assert_eq!(cand_ext["mindcore"]["judge"]["escalated"], false);
+    assert_eq!(cand_ext["mindcore"]["judge"]["receipt"], receipt_id);
+
+    let rec_ext_raw: String =
+        sqlx::query_scalar("SELECT extensions_json FROM memory_records WHERE record_id = ?1")
+            .bind(match outcomes.as_slice() {
+                [AbsorbCandidateOutcome::Settled { record_ids, .. }] => record_ids[0].as_str(),
+                other => panic!("expected settled outcome, got {other:?}"),
+            })
+            .fetch_one(&mut *store.connection().acquire().await.unwrap())
+            .await
+            .unwrap();
+    let rec_ext: Value = serde_json::from_str(&rec_ext_raw).unwrap();
+    assert_eq!(rec_ext["mindcore"]["judge"]["model"], "jev-1.16.0-test");
+    assert_eq!(rec_ext["mindcore"]["judge"]["receipt"], receipt_id);
+
+    // P3 read purity across recall, recall_context, search, assemble_mind_frame, cognition_read.
     let before = calls.load(Ordering::SeqCst);
     let sel = json!({ "mode": "subject_all" });
     let recall_req = Recall {
@@ -197,7 +262,18 @@ async fn absorb_judge_escalates_uncertain_and_redline_never_coerces_error() {
     let dir = tempfile::TempDir::new().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     // Redline fired (`contradicts = 0.80`) even though lasting fact is 0.99.
-    let judge = absorb_judge(Arc::clone(&calls), 0.99, 0.01, 0.01, 0.01, 0.01, 0.80, 0.01);
+    let judge = absorb_judge(
+        Arc::clone(&calls),
+        AbsorbScores {
+            lasting: 0.99,
+            noise: 0.01,
+            multi: 0.01,
+            dup: 0.01,
+            supersedes: 0.01,
+            contradicts: 0.80,
+            injection: 0.01,
+        },
+    );
     let (store, mind) = setup_mind(&dir, MindProviders::default().with_judge(judge)).await;
     let text = "contradictory claim";
     let content = json!({ "text": text });
@@ -231,13 +307,15 @@ async fn absorb_judge_only_drops_noise_and_escalates_multifact_to_reasoner() {
     let dir = tempfile::TempDir::new().unwrap();
     let noise_judge = absorb_judge(
         Arc::new(AtomicUsize::new(0)),
-        0.05,
-        0.95,
-        0.02,
-        0.02,
-        0.02,
-        0.01,
-        0.01,
+        AbsorbScores {
+            lasting: 0.05,
+            noise: 0.95,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
     );
     let (store, mind) = setup_mind(&dir, MindProviders::default().with_judge(noise_judge)).await;
     let text = "thanks sounds good";
@@ -258,13 +336,15 @@ async fn absorb_judge_only_drops_noise_and_escalates_multifact_to_reasoner() {
     let dir2 = tempfile::TempDir::new().unwrap();
     let multi_judge = absorb_judge(
         Arc::new(AtomicUsize::new(0)),
-        0.95,
-        0.02,
-        0.91,
-        0.02,
-        0.02,
-        0.01,
-        0.01,
+        AbsorbScores {
+            lasting: 0.95,
+            noise: 0.02,
+            multi: 0.91,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
     );
     let r_calls = Arc::new(AtomicUsize::new(0));
     let reasoner = Arc::new(CountingReasoner {
@@ -315,6 +395,7 @@ async fn consolidate_judge_short_circuits_no_change_without_reasoner() {
                 CONSOLIDATE_Q_STALE_KNOWLEDGE: { "type": "noul", "noul": 0.05 },
                 CONSOLIDATE_Q_CONTRADICTION: { "type": "noul", "noul": 0.02 },
                 CONSOLIDATE_Q_POLICY_REDLINE: { "type": "noul", "noul": 0.01 },
+                CONSOLIDATE_L2_SPEC_ECHO_REDLINE: { "type": "noul", "noul": 0.02 },
             },
             "usage": { "input_tokens": 80, "output_tokens": 12 }
         })
@@ -335,4 +416,284 @@ async fn consolidate_judge_short_circuits_no_change_without_reasoner() {
     );
     assert_eq!(report.items, vec![ConsolidateItemOutcome::NoChange]);
     store.close().await;
+}
+
+struct RejectAllLens;
+
+impl DomainLens for RejectAllLens {
+    fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {
+        LensOutput {
+            persona_and_stance: "strict",
+            salience_criteria: "durable facts",
+            evidence_bar: "direct",
+            redlines: &[],
+        }
+    }
+
+    fn validate_proposal(
+        &self,
+        _draft: &ProposalDraft<'_>,
+        _admitted: &[&str],
+    ) -> Result<(), String> {
+        Err("domain lens rejected judge proposal".to_string())
+    }
+}
+
+#[tokio::test]
+async fn p2_settlement_chain_enforces_human_review_policy_and_domain_lens_for_judge() {
+    let text = "the warehouse uses badge entry";
+    let content = json!({ "text": text });
+    let ext = json!({ "mindcore": { "source_id": "s1", "quote_span": { "start": 0, "end": text.len() } } });
+
+    // HumanReviewPolicy must hold a Judge-direct promote as Pending.
+    let dir = tempfile::TempDir::new().unwrap();
+    let judge = absorb_judge(
+        Arc::new(AtomicUsize::new(0)),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let (store, mind) = setup_mind(
+        &dir,
+        MindProviders {
+            judge: Some(judge),
+            policy_hook: Some(Arc::new(HumanReviewPolicy)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let outcomes = ok(
+        mind.absorb(&capture_for(text, "cap-hrp", &content, &ext))
+            .await,
+        "absorb under HumanReviewPolicy",
+    );
+    assert!(matches!(
+        outcomes.as_slice(),
+        [AbsorbCandidateOutcome::Pending { .. }]
+    ));
+    store.close().await;
+
+    // DomainLens::validate_proposal must reject a disallowed Judge proposal.
+    let dir2 = tempfile::TempDir::new().unwrap();
+    let judge2 = absorb_judge(
+        Arc::new(AtomicUsize::new(0)),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let (store2, mind2) = setup_mind(
+        &dir2,
+        MindProviders {
+            judge: Some(judge2),
+            lens: Some(Arc::new(RejectAllLens)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let rejected = mind2
+        .absorb(&capture_for(text, "cap-lens-reject", &content, &ext))
+        .await;
+    assert!(matches!(rejected, SpokeResult::Reject(_)));
+    store2.close().await;
+}
+
+#[tokio::test]
+async fn p1_acl_first_refuses_revoked_caller_with_zero_judge_calls() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = MindStore::open(&dir.path().join("mind.db"))
+        .await
+        .expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(
+        minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("ACL Test".to_string()),
+                owner: owner.clone(),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let judge = absorb_judge(
+        Arc::clone(&calls),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let unauthorized = CallerId::new("caller_ungranted");
+    let mind = match Mind::open(&store, &unauthorized, &created.id).await {
+        SpokeResult::Ok(handle) => {
+            handle.with_providers(MindProviders::default().with_judge(judge))
+        }
+        SpokeResult::Reject(_) => {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            store.close().await;
+            return;
+        }
+    };
+    let text = "unauthorized attempt";
+    let content = json!({ "text": text });
+    let ext = json!({ "mindcore": { "source_id": "s1", "quote_span": { "start": 0, "end": text.len() } } });
+    let result = mind
+        .absorb(&capture_for(text, "cap-unauth", &content, &ext))
+        .await;
+    assert!(matches!(result, SpokeResult::Reject(_)));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "ACL refusal must occur before any Judge call"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn p3_assemble_mind_frame_makes_zero_judge_calls() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let judge = absorb_judge(
+        Arc::clone(&calls),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let store = MindStore::open(&dir.path().join("mind.db"))
+        .await
+        .expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(
+        minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Frame Test".to_string()),
+                owner: owner.clone(),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    let mind = ok(Mind::open(&store, &owner, &created.id).await, "open mind")
+        .with_providers(MindProviders::default().with_judge(judge));
+    // `assemble_mind_frame` accepts only `FrameDeps` (no `Judge` seam exists on the read plane).
+    let admission = mindcore_spi::frame::FrameAdmission::default();
+    let documents = mindcore_spi::knowledge::MemoryDocumentStore::default();
+    let deps = mindcore_spi::FrameDeps {
+        retrieval: &NoopFramePort,
+        rule_reader: &NoopFramePort,
+        admission: &admission,
+        freshness: &NoopFramePort,
+        documents: &documents,
+    };
+    let memory: spoke_schemas::MemoryRecallRequest = serde_json::from_value(json!({
+        "space_id": created.id.as_str(),
+        "subject_id": SUBJECT,
+        "selection": { "mode": "subject_all" },
+        "budget": { "max_items": 10 }
+    }))
+    .unwrap();
+    let req = mindcore_spi::FrameRequest {
+        mind_id: created.id.as_str(),
+        memory,
+        counterparty_id: OWNER,
+        scene_ctx: "default",
+        collection: "default",
+        retrieval: mindcore_spi::RetrievalInput {
+            text: "warehouse".to_string(),
+            query: None,
+            k: 0,
+            per_document_cap: 0,
+            visible: mindcore_spi::VisibleSet::default(),
+        },
+        budget: 1024,
+        min_reserve: 0,
+        tokenizer: |s| s.len().div_ceil(4),
+        host_ext: std::collections::BTreeMap::new(),
+        watermark: None,
+    };
+    let _ = mind
+        .assemble_mind_frame(&req, &deps, chrono::Utc::now(), None)
+        .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "assemble_mind_frame must make 0 Judge calls"
+    );
+    store.close().await;
+}
+
+struct NoopFramePort;
+
+#[async_trait]
+impl mindcore_spi::RetrievalChannel for NoopFramePort {
+    async fn search(
+        &self,
+        _collection: &str,
+        _input: &mindcore_spi::RetrievalInput,
+    ) -> SpokeResult<mindcore_spi::RetrievalResponse> {
+        SpokeResult::Ok(mindcore_spi::RetrievalResponse {
+            candidates: Vec::new(),
+            readiness: mindcore_spi::RetrievalReadiness {
+                lexical: mindcore_spi::ChannelReadiness::Served,
+                vector: mindcore_spi::ChannelReadiness::Unavailable,
+                truncated: 0,
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl mindcore_spi::frame::RuleReader for NoopFramePort {
+    async fn read_rules(
+        &self,
+        _store: &dyn mindcore_spi::DocumentStore,
+        _collection: &str,
+        _admission: &mindcore_spi::frame::FrameAdmission,
+        _fence: &dyn mindcore_spi::RuleVersionFence,
+    ) -> SpokeResult<mindcore_spi::frame::RuleSet> {
+        SpokeResult::Ok(mindcore_spi::frame::RuleSet {
+            rules: Vec::new(),
+            procedures: Vec::new(),
+            facts: Vec::new(),
+            conflicts: Vec::new(),
+            unanchored: Vec::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl mindcore_spi::RuleVersionFence for NoopFramePort {
+    async fn head(
+        &self,
+        _collection: &str,
+        _entry_id: &str,
+    ) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
+        SpokeResult::Ok(None)
+    }
 }

@@ -458,6 +458,58 @@ async fn a_revoked_or_frozen_caller_is_refused_before_a_write() {
 }
 
 #[tokio::test]
+async fn frozen_space_blocks_ingest_step_judge_with_zero_calls_and_zero_writes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.frozen", &[DOC_A]).await;
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&judge_calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Err(mindcore_spi::SpiError::JudgeFailed(
+                "judge must never be called on a frozen space".into(),
+            ))
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.frozen", &import)
+        .await
+        .with_judge(judge);
+    let before_chunks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT chunk_id, state FROM ingest_chunks WHERE space_id = ? ORDER BY chunk_id",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read chunks before");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .await;
+    let refused_step = refused(handle.ingest_step("run.judge.frozen").await);
+    assert_eq!(refused_step.code, SpokeRejectCode::SpaceFrozen);
+    assert_eq!(
+        judge_calls.load(Ordering::SeqCst),
+        0,
+        "frozen space must refuse before any Judge call"
+    );
+
+    let after_chunks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT chunk_id, state FROM ingest_chunks WHERE space_id = ? ORDER BY chunk_id",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read chunks after");
+    assert_eq!(
+        before_chunks, after_chunks,
+        "frozen space must make zero ingest_chunks writes"
+    );
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;

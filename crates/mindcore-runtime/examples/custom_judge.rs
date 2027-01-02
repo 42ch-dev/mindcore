@@ -14,8 +14,9 @@ use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     AbsorbCandidateOutcome, Capture, Mind, MindProviders, Recall, SystemOneJsonJudge,
-    ABSORB_Q_CONTRADICTS, ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT, ABSORB_Q_MULTI_FACT,
-    ABSORB_Q_NOISE, ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
+    ABSORB_L2_CROSS_SCOPE_REDLINE, ABSORB_L2_SECRET_REDLINE, ABSORB_Q_CONTRADICTS,
+    ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT, ABSORB_Q_MULTI_FACT, ABSORB_Q_NOISE,
+    ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
 };
 use mindcore_sqlite::MindStore;
 use serde_json::{json, Value};
@@ -100,6 +101,8 @@ async fn main() {
                     ABSORB_Q_SUPERSEDES: { "type": "noul", "noul": supersedes },
                     ABSORB_Q_CONTRADICTS: { "type": "noul", "noul": contradicts },
                     ABSORB_Q_PROMPT_INJECTION: { "type": "noul", "noul": injection },
+                    ABSORB_L2_SECRET_REDLINE: { "type": "noul", "noul": 0.01 },
+                    ABSORB_L2_CROSS_SCOPE_REDLINE: { "type": "noul", "noul": 0.01 },
                 },
                 "usage": { "input_tokens": 110, "output_tokens": 21 }
             });

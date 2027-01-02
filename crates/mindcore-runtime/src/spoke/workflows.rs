@@ -2392,6 +2392,52 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         internal(format!("judge provenance could not be written: {error}"))
                     })?;
             }
+            // Mirror compact non-breaking provenance into `extensions_json` on matching candidate
+            // rows (zero migration; `0027_memory_extensions.sql` already exists).
+            let existing_ext: Option<String> = sqlx::query_scalar(
+                "SELECT extensions_json FROM memory_candidates \
+                 WHERE space_id = ?1 AND candidate_id = ?2",
+            )
+            .bind(space_id)
+            .bind(target_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|error| {
+                internal(format!("candidate extensions could not be read: {error}"))
+            })?;
+            if let Some(raw_ext) = existing_ext {
+                let mut ext_obj: Map<String, Value> = serde_json::from_str(&raw_ext)
+                    .map_err(|error| internal(format!("candidate extensions invalid: {error}")))?;
+                let mindcore_entry = ext_obj
+                    .entry("mindcore".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(mindcore_map) = mindcore_entry.as_object_mut() {
+                    mindcore_map.insert(
+                        "judge".to_string(),
+                        json!({
+                            "model": provenance.model,
+                            "contract_digest": provenance.contract_digest,
+                            "escalated": provenance.escalated,
+                            "receipt": receipt_id,
+                        }),
+                    );
+                }
+                let updated_ext = serde_json::to_string(&ext_obj).map_err(|error| {
+                    internal(format!("candidate extensions encode failed: {error}"))
+                })?;
+                sqlx::query(
+                    "UPDATE memory_candidates SET extensions_json = ?1 \
+                     WHERE space_id = ?2 AND candidate_id = ?3",
+                )
+                .bind(updated_ext)
+                .bind(space_id)
+                .bind(target_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal(format!("candidate extensions update failed: {error}"))
+                })?;
+            }
             Ok(())
         }
         .await;

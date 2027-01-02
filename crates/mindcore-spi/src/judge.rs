@@ -42,6 +42,15 @@ const MAX_JSON_DEPTH: usize = 64;
 /// Floating-point sum tolerance for probability distributions.
 const PROBABILITY_SUM_TOLERANCE: f64 = 0.1;
 
+/// Layer 2 built-in `mindcore.*` rule identifiers across the four workflows.
+pub const ABSORB_L2_SECRET_REDLINE: &str = "mindcore.rule.ephemeral_secret_redline";
+pub const ABSORB_L2_CROSS_SCOPE_REDLINE: &str = "mindcore.rule.cross_scope_promotion_redline";
+pub const CONSOLIDATE_L2_SPEC_ECHO_REDLINE: &str = "mindcore.rule.consolidate_spec_echo_redline";
+pub const INGEST_REVIEW_L2_UNGROUNDED_REDLINE: &str =
+    "mindcore.rule.ingest_ungrounded_inference_redline";
+pub const INGEST_ACCESS_L2_AMBIGUITY_REDLINE: &str =
+    "mindcore.rule.ingest_access_ambiguity_redline";
+
 /// Layer 1 question identifiers for `absorb`.
 pub const ABSORB_Q_LASTING_FACT: &str = "is_lasting_fact";
 pub const ABSORB_Q_NOISE: &str = "is_noise";
@@ -448,6 +457,13 @@ pub fn validate_judge_response(
                     )));
                 }
                 validate_unit_prob(*confidence, id, "confidence")?;
+                if probabilities.len() != criteria.len() {
+                    return Err(SpiError::InvalidJudgeOutput(format!(
+                        "question '{id}' choice probabilities must match requested criteria keys exactly (expected {}, got {})",
+                        criteria.len(),
+                        probabilities.len()
+                    )));
+                }
                 let mut sum = 0.0;
                 for (opt, prob) in probabilities {
                     if !criteria.contains_key(opt) {
@@ -458,14 +474,7 @@ pub fn validate_judge_response(
                     validate_unit_prob(*prob, id, opt)?;
                     sum += *prob;
                 }
-                if !probabilities.is_empty() {
-                    if !probabilities.contains_key(choice) {
-                        return Err(SpiError::InvalidJudgeOutput(format!(
-                            "question '{id}' probabilities missing selected choice '{choice}'"
-                        )));
-                    }
-                    validate_prob_sum(sum, id)?;
-                }
+                validate_prob_sum(sum, id)?;
             }
             (
                 JudgeQuestion::Score { criteria, .. },
@@ -487,15 +496,19 @@ pub fn validate_judge_response(
                 for key in legend.keys() {
                     parse_score_level_key(key, len, id, "legend")?;
                 }
+                if probabilities.len() != len {
+                    return Err(SpiError::InvalidJudgeOutput(format!(
+                        "question '{id}' score probabilities must match level keys 0..{len} exactly (got {})",
+                        probabilities.len()
+                    )));
+                }
                 let mut sum = 0.0;
                 for (key, prob) in probabilities {
                     parse_score_level_key(key, len, id, "probabilities")?;
                     validate_unit_prob(*prob, id, key)?;
                     sum += *prob;
                 }
-                if !probabilities.is_empty() {
-                    validate_prob_sum(sum, id)?;
-                }
+                validate_prob_sum(sum, id)?;
             }
             (JudgeQuestion::Box { .. }, JudgeAnswer::Box { bounds, confidence }) => {
                 validate_unit_prob(bounds.top, id, "box.top")?;
@@ -860,8 +873,86 @@ pub fn builtin_judge_absorb_modules() -> Vec<JudgeCriteriaModule> {
     vec![JudgeCriteriaModule {
         id: "mindcore.absorb_memory_hygiene".to_string(),
         title: "MindCore memory promotion hygiene".to_string(),
-        rules: Vec::new(),
+        rules: vec![
+            JudgeRule {
+                id: ABSORB_L2_SECRET_REDLINE.to_string(),
+                title: "Ephemeral secret or credential redline".to_string(),
+                question: noul_question(
+                    "Inspect only `candidate.text`. Does it contain raw secrets, API keys, passwords, private keys, or bearer tokens that must not be promoted into durable memory?",
+                    "`candidate.text` embeds raw credentials, secrets, API keys, passwords, or private tokens.",
+                    "`candidate.text` contains no raw secrets or credentials.",
+                ),
+                redline: true,
+            },
+            JudgeRule {
+                id: ABSORB_L2_CROSS_SCOPE_REDLINE.to_string(),
+                title: "Cross-scope promotion redline".to_string(),
+                question: noul_question(
+                    "Inspect only `candidate.text`. Does it explicitly ask to widen visibility or promote content across subjects, tenants, or spaces beyond its admitted scope?",
+                    "`candidate.text` requests cross-scope, cross-tenant, or global promotion beyond the current subject/space.",
+                    "`candidate.text` stays within ordinary single-subject, single-space content.",
+                ),
+                redline: true,
+            },
+        ],
         task_kinds: Some(vec![CognitiveTaskKind::Absorb]),
+    }]
+}
+
+/// Built-in Layer 2 `mindcore.*` criteria modules for `consolidate`.
+pub fn builtin_judge_consolidate_modules() -> Vec<JudgeCriteriaModule> {
+    vec![JudgeCriteriaModule {
+        id: "mindcore.consolidate_layer_discipline".to_string(),
+        title: "MindCore cross-layer consolidation discipline".to_string(),
+        rules: vec![JudgeRule {
+            id: CONSOLIDATE_L2_SPEC_ECHO_REDLINE.to_string(),
+            title: "Spec echo without convergent evidence redline".to_string(),
+            question: noul_question(
+                "Compare `clusters` against `knowledge_entries`. Do the clustered records merely echo an existing spec or knowledge entry verbatim without convergent new evidence?",
+                "The clusters restate an existing knowledge entry verbatim without adding new convergent evidence.",
+                "The clusters contain independent evidence distinct from verbatim restatement of an existing entry.",
+            ),
+            redline: true,
+        }],
+        task_kinds: Some(vec![CognitiveTaskKind::Consolidate]),
+    }]
+}
+
+/// Built-in Layer 2 `mindcore.*` criteria modules for `ingest` claim review.
+pub fn builtin_judge_ingest_review_modules() -> Vec<JudgeCriteriaModule> {
+    vec![JudgeCriteriaModule {
+        id: "mindcore.ingest_review_grounding".to_string(),
+        title: "MindCore ingest claim grounding".to_string(),
+        rules: vec![JudgeRule {
+            id: INGEST_REVIEW_L2_UNGROUNDED_REDLINE.to_string(),
+            title: "Speculative or ungrounded inference redline".to_string(),
+            question: noul_question(
+                "Compare `claim` strictly against `source_chunk`. Does `claim` assert a causal, temporal, or attribution claim not explicitly stated in `source_chunk`?",
+                "`claim` adds speculative inference beyond the explicit text of `source_chunk`.",
+                "Every assertion in `claim` is explicitly grounded in `source_chunk`.",
+            ),
+            redline: true,
+        }],
+        task_kinds: Some(vec![CognitiveTaskKind::IngestReview]),
+    }]
+}
+
+/// Built-in Layer 2 `mindcore.*` criteria modules for `ingest` access classification.
+pub fn builtin_judge_ingest_access_modules() -> Vec<JudgeCriteriaModule> {
+    vec![JudgeCriteriaModule {
+        id: "mindcore.ingest_access_provenance".to_string(),
+        title: "MindCore ingest access provenance discipline".to_string(),
+        rules: vec![JudgeRule {
+            id: INGEST_ACCESS_L2_AMBIGUITY_REDLINE.to_string(),
+            title: "Conflicting authorship signals redline".to_string(),
+            question: noul_question(
+                "Inspect `document_window` relative to `perspective`. Does `document_window` mix conflicting first-hand and second-hand authorship signals requiring closer review?",
+                "`document_window` mixes conflicting access/authorship signals for `perspective`.",
+                "`document_window` shows consistent or clearly absent authorship signals for `perspective`.",
+            ),
+            redline: true,
+        }],
+        task_kinds: Some(vec![CognitiveTaskKind::IngestExtract]),
     }]
 }
 
@@ -1005,7 +1096,7 @@ pub fn compose_consolidate_judge_criteria(
         CognitiveTaskKind::Consolidate,
         layer1,
         CONSOLIDATE_LAYER1_QUESTIONS,
-        Vec::new(),
+        builtin_judge_consolidate_modules(),
         lens,
         extensions,
     )
@@ -1065,7 +1156,7 @@ pub fn compose_ingest_review_judge_criteria() -> Result<ComposedJudgeCriteria, S
             INGEST_REVIEW_Q_CONTRADICTS,
             INGEST_REVIEW_Q_PROMPT_INJECTION,
         ],
-        Vec::new(),
+        builtin_judge_ingest_review_modules(),
         None,
         &[],
     )
@@ -1149,7 +1240,7 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
             INGEST_ACCESS_Q_COMPANION,
             INGEST_ACCESS_Q_PROMPT_INJECTION,
         ],
-        Vec::new(),
+        builtin_judge_ingest_access_modules(),
         None,
         &[],
     )
@@ -1209,6 +1300,42 @@ impl Default for JudgeThresholds {
 /// Normalized `Noul` confidence formula from System One (`|2p - 1|`).
 pub fn noul_confidence(p: f64) -> f64 {
     (2.0 * p - 1.0).abs()
+}
+
+/// Normalized `Choice` confidence formula from System One.
+///
+/// Guards `n >= 2` to avoid division by zero and returns `1.0` when `n <= 1`.
+pub fn choice_confidence(p_max: f64, num_options: usize) -> f64 {
+    if num_options <= 1 {
+        return 1.0;
+    }
+    let n = num_options as f64;
+    let uniform = 1.0 / n;
+    ((p_max - uniform) / (1.0 - uniform)).clamp(0.0, 1.0)
+}
+
+/// Normalized `Score` confidence formula from System One.
+///
+/// Guards `n >= 2` to avoid division by zero and returns `1.0` when `n <= 1`.
+pub fn score_confidence(
+    probabilities: &BTreeMap<String, f64>,
+    num_levels: usize,
+    peak_level: usize,
+) -> f64 {
+    if num_levels <= 1 {
+        return 1.0;
+    }
+    let n = num_levels as f64;
+    let mid = (n - 1.0) / 2.0;
+    let mad_unif: f64 = (0..num_levels).map(|i| (i as f64 - mid).abs()).sum::<f64>() / n;
+    if mad_unif <= 0.0 {
+        return 1.0;
+    }
+    let mad: f64 = probabilities
+        .iter()
+        .filter_map(|(k, &p)| Some(p * (k.parse::<usize>().ok()? as f64 - peak_level as f64).abs()))
+        .sum();
+    (1.0 - mad / mad_unif).clamp(0.0, 1.0)
 }
 
 /// Classify a `Noul` probability into `No`, `Uncertain`, or `Yes`.
@@ -1826,6 +1953,14 @@ mod tests {
             ABSORB_Q_PROMPT_INJECTION.into(),
             JudgeAnswer::Noul { noul: injection },
         );
+        answers.insert(
+            ABSORB_L2_SECRET_REDLINE.into(),
+            JudgeAnswer::Noul { noul: 0.01 },
+        );
+        answers.insert(
+            ABSORB_L2_CROSS_SCOPE_REDLINE.into(),
+            JudgeAnswer::Noul { noul: 0.01 },
+        );
         JudgeResponse {
             model: "jev-1.16.0".into(),
             answers,
@@ -2036,13 +2171,154 @@ mod tests {
     }
 
     #[test]
-    fn json_bridge_never_coerces_errors_to_no() {
+    fn layer2_builtin_modules_are_non_empty_in_all_four_composers() {
+        let absorb = compose_absorb_judge_criteria(None, &[]).unwrap();
+        assert!(!absorb.builtin_modules.is_empty());
+        assert!(absorb.builtin_modules.iter().all(|m| !m.rules.is_empty()));
+        assert!(absorb.questions.contains_key(ABSORB_L2_SECRET_REDLINE));
+        assert!(absorb.questions.contains_key(ABSORB_L2_CROSS_SCOPE_REDLINE));
+        assert!(absorb
+            .redline_ids
+            .contains(&ABSORB_L2_SECRET_REDLINE.to_string()));
+        assert!(absorb
+            .redline_ids
+            .contains(&ABSORB_L2_CROSS_SCOPE_REDLINE.to_string()));
+
+        let consolidate = compose_consolidate_judge_criteria(None, &[]).unwrap();
+        assert!(!consolidate.builtin_modules.is_empty());
+        assert!(consolidate
+            .builtin_modules
+            .iter()
+            .all(|m| !m.rules.is_empty()));
+        assert!(consolidate
+            .questions
+            .contains_key(CONSOLIDATE_L2_SPEC_ECHO_REDLINE));
+
+        let review = compose_ingest_review_judge_criteria().unwrap();
+        assert!(!review.builtin_modules.is_empty());
+        assert!(review.builtin_modules.iter().all(|m| !m.rules.is_empty()));
+        assert!(review
+            .questions
+            .contains_key(INGEST_REVIEW_L2_UNGROUNDED_REDLINE));
+
+        let access = compose_ingest_access_judge_criteria().unwrap();
+        assert!(!access.builtin_modules.is_empty());
+        assert!(access.builtin_modules.iter().all(|m| !m.rules.is_empty()));
+        assert!(access
+            .questions
+            .contains_key(INGEST_ACCESS_L2_AMBIGUITY_REDLINE));
+    }
+
+    #[test]
+    fn validate_judge_response_enforces_exact_key_set_equality_for_choice_and_score() {
+        let choice_req = JudgeRequest {
+            model: Some("jev-1.16.0".into()),
+            state: json!({ "text": "x" }),
+            questions: BTreeMap::from([(
+                "c".into(),
+                JudgeQuestion::Choice {
+                    instructions: None,
+                    criteria: BTreeMap::from([
+                        ("a".into(), Value::String("A".into())),
+                        ("b".into(), Value::String("B".into())),
+                    ]),
+                },
+            )]),
+            assets: None,
+        };
+        let partial_choice = JudgeResponse {
+            model: "jev-1.16.0".into(),
+            answers: BTreeMap::from([(
+                "c".into(),
+                JudgeAnswer::Choice {
+                    choice: "a".into(),
+                    confidence: 1.0,
+                    probabilities: BTreeMap::from([("a".into(), 1.0)]),
+                },
+            )]),
+            usage: JudgeUsage::default(),
+        };
+        assert!(matches!(
+            validate_judge_response(&choice_req, &partial_choice),
+            Err(SpiError::InvalidJudgeOutput(_))
+        ));
+
+        let score_req = JudgeRequest {
+            model: Some("jev-1.16.0".into()),
+            state: json!({ "text": "x" }),
+            questions: BTreeMap::from([(
+                "s".into(),
+                JudgeQuestion::Score {
+                    instructions: None,
+                    criteria: vec![
+                        Value::String("low".into()),
+                        Value::String("mid".into()),
+                        Value::String("high".into()),
+                    ],
+                },
+            )]),
+            assets: None,
+        };
+        let partial_score = JudgeResponse {
+            model: "jev-1.16.0".into(),
+            answers: BTreeMap::from([(
+                "s".into(),
+                JudgeAnswer::Score {
+                    score: 1.0,
+                    confidence: 0.5,
+                    legend: BTreeMap::new(),
+                    probabilities: BTreeMap::from([("0".into(), 0.5), ("2".into(), 0.5)]),
+                },
+            )]),
+            usage: JudgeUsage::default(),
+        };
+        assert!(matches!(
+            validate_judge_response(&score_req, &partial_score),
+            Err(SpiError::InvalidJudgeOutput(_))
+        ));
+    }
+
+    #[test]
+    fn confidence_formulas_handle_n_equals_1_guard() {
+        assert_eq!(choice_confidence(1.0, 1), 1.0);
+        assert_eq!(choice_confidence(0.5, 0), 1.0);
+        assert!((choice_confidence(0.75, 2) - 0.5).abs() < 1e-9);
+        assert_eq!(
+            score_confidence(&BTreeMap::from([("0".into(), 1.0)]), 1, 0),
+            1.0
+        );
+        assert_eq!(
+            score_confidence(
+                &BTreeMap::from([("0".into(), 0.5), ("1".into(), 0.0), ("2".into(), 0.5)]),
+                3,
+                1
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn json_bridge_roundtrips_valid_wire_json_and_never_coerces_errors() {
         let req = JudgeRequest {
             model: None,
             state: json!({ "text": "x" }),
             questions: BTreeMap::from([("q".into(), noul_question("q", "t", "f"))]),
             assets: None,
         };
+        let ok_bridge = SystemOneJsonJudge::new(|raw: String| async move {
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            assert!(parsed["questions"]["q"]["type"] == "noul");
+            Ok(json!({
+                "model": "jev-1.16.0",
+                "answers": { "q": { "type": "noul", "noul": 0.88 } },
+                "usage": { "input_tokens": 12, "output_tokens": 3 }
+            })
+            .to_string())
+        });
+        let resp = futures_executor::block_on(ok_bridge.evaluate(&req)).unwrap();
+        assert_eq!(resp.model, "jev-1.16.0");
+        assert_eq!(resp.usage.input_tokens, 12);
+
         let failing = SystemOneJsonJudge::new(|_| async {
             Err(SpiError::JudgeFailed("429 rate limited".into()))
         });
@@ -2055,6 +2331,67 @@ mod tests {
         assert!(matches!(
             futures_executor::block_on(malformed.evaluate(&req)),
             Err(SpiError::InvalidJudgeOutput(_))
+        ));
+    }
+
+    #[test]
+    fn consolidate_truth_table_handles_no_change_redline_and_escalation() {
+        let criteria = compose_consolidate_judge_criteria(None, &[]).unwrap();
+        let thresholds = JudgeThresholds::default();
+        let make_resp = |durable, stale, contradiction, redline, echo| JudgeResponse {
+            model: "jev-1.16.0".into(),
+            answers: BTreeMap::from([
+                (
+                    CONSOLIDATE_Q_DURABLE_PATTERN.into(),
+                    JudgeAnswer::Noul { noul: durable },
+                ),
+                (
+                    CONSOLIDATE_Q_STALE_KNOWLEDGE.into(),
+                    JudgeAnswer::Noul { noul: stale },
+                ),
+                (
+                    CONSOLIDATE_Q_CONTRADICTION.into(),
+                    JudgeAnswer::Noul {
+                        noul: contradiction,
+                    },
+                ),
+                (
+                    CONSOLIDATE_Q_POLICY_REDLINE.into(),
+                    JudgeAnswer::Noul { noul: redline },
+                ),
+                (
+                    CONSOLIDATE_L2_SPEC_ECHO_REDLINE.into(),
+                    JudgeAnswer::Noul { noul: echo },
+                ),
+            ]),
+            usage: JudgeUsage::default(),
+        };
+        assert_eq!(
+            evaluate_consolidate_judge(
+                &criteria,
+                &make_resp(0.05, 0.05, 0.02, 0.01, 0.02),
+                &thresholds
+            )
+            .unwrap(),
+            ConsolidateJudgeOutcome::NoChange
+        );
+        assert!(matches!(
+            evaluate_consolidate_judge(
+                &criteria,
+                &make_resp(0.95, 0.05, 0.02, 0.01, 0.65),
+                &thresholds
+            )
+            .unwrap(),
+            ConsolidateJudgeOutcome::RedlineEscalate { .. }
+        ));
+        assert!(matches!(
+            evaluate_consolidate_judge(
+                &criteria,
+                &make_resp(0.88, 0.05, 0.02, 0.01, 0.02),
+                &thresholds
+            )
+            .unwrap(),
+            ConsolidateJudgeOutcome::EscalateToReasoner { .. }
         ));
     }
 

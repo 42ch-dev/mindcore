@@ -346,6 +346,10 @@ impl Mind {
         let Some(judge) = self.judge() else {
             return finish(session.next().await);
         };
+        // P1 ACL-first: enforce live grant, subject fence, and space freeze before any Judge call.
+        if let Err(reject) = session.require_writable().await {
+            return SpokeResult::Reject(reject);
+        }
         loop {
             let step = match session.next().await {
                 Ok(step) => step,
@@ -1172,6 +1176,8 @@ impl<'a> Session<'a> {
         request: &RoleRequest,
         value: &Value,
     ) -> Result<(), SpokeReject> {
+        // Re-verify live grant, subject fence, and space freeze before writing any checkpoint.
+        self.require_writable().await?;
         let (space, requester, run_id) = self.key_parts();
         let key = RunKey {
             space_id: &space,
@@ -1722,5 +1728,154 @@ async fn try_judge_ingest_access(
             "date_quote": null,
         }))),
         mindcore_spi::IngestAccessJudgeOutcome::EscalateToReasoner { .. } => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod judge_fast_path_tests {
+    use super::*;
+    use mindcore_spi::{
+        SystemOneJsonJudge, INGEST_ACCESS_L2_AMBIGUITY_REDLINE, INGEST_ACCESS_Q_COMPANION,
+        INGEST_ACCESS_Q_KIND, INGEST_ACCESS_Q_PROMPT_INJECTION,
+        INGEST_REVIEW_L2_UNGROUNDED_REDLINE, INGEST_REVIEW_Q_CONTRADICTS,
+        INGEST_REVIEW_Q_NEEDS_REVISION, INGEST_REVIEW_Q_PROMPT_INJECTION,
+        INGEST_REVIEW_Q_SUPPORTED,
+    };
+
+    fn review_judge(
+        supported: f64,
+        needs_rev: f64,
+        contradicts: f64,
+    ) -> SystemOneJsonJudge<
+        impl Fn(String) -> std::future::Ready<Result<String, mindcore_spi::SpiError>> + Send + Sync,
+    > {
+        SystemOneJsonJudge::new(move |_| {
+            std::future::ready(Ok(json!({
+                "model": "jev-1.16.0-test",
+                "answers": {
+                    INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": supported },
+                    INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": needs_rev },
+                    INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": contradicts },
+                    INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                    INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+                },
+                "usage": { "input_tokens": 50, "output_tokens": 10 }
+            })
+            .to_string()))
+        })
+    }
+
+    fn access_judge(
+        kind: &str,
+        p_kind: f64,
+        companion: f64,
+    ) -> SystemOneJsonJudge<
+        impl Fn(String) -> std::future::Ready<Result<String, mindcore_spi::SpiError>> + Send + Sync,
+    > {
+        let kind = kind.to_string();
+        SystemOneJsonJudge::new(move |_| {
+            let mut probs = serde_json::Map::new();
+            let rem = (1.0 - p_kind) / 4.0;
+            for opt in ["experienced", "learned", "receipt", "own_record", "none"] {
+                probs.insert(
+                    opt.to_string(),
+                    json!(if opt == kind { p_kind } else { rem }),
+                );
+            }
+            let conf = mindcore_spi::choice_confidence(p_kind, 5);
+            std::future::ready(Ok(json!({
+                "model": "jev-1.16.0-test",
+                "answers": {
+                    INGEST_ACCESS_Q_KIND: {
+                        "type": "choice",
+                        "choice": kind,
+                        "confidence": conf,
+                        "probabilities": probs,
+                    },
+                    INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": companion },
+                    INGEST_ACCESS_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                    INGEST_ACCESS_L2_AMBIGUITY_REDLINE: { "type": "noul", "noul": 0.01 },
+                },
+                "usage": { "input_tokens": 60, "output_tokens": 12 }
+            })
+            .to_string()))
+        })
+    }
+
+    #[tokio::test]
+    async fn ingest_review_fast_path_accept_reject_and_revise_escalation() {
+        let payload = json!({
+            "chunk_text": "The gate closes at dusk.",
+            "claims": [{ "index": 0, "content": { "text": "The gate closes at dusk." } }]
+        })
+        .to_string();
+
+        let accept =
+            crate::ingest::try_judge_ingest_review(&review_judge(0.95, 0.05, 0.02), &payload, true)
+                .await
+                .unwrap()
+                .expect("accept fast-path");
+        assert_eq!(accept["decisions"][0]["action"], "accept");
+        assert!(accept["decisions"][0].get("kind").is_some());
+
+        let reject = crate::ingest::try_judge_ingest_review(
+            &review_judge(0.05, 0.05, 0.02),
+            &payload,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("reject fast-path");
+        assert_eq!(reject["decisions"][0]["action"], "reject");
+        assert!(reject["decisions"][0].get("kind").is_none());
+
+        let revise =
+            crate::ingest::try_judge_ingest_review(&review_judge(0.65, 0.85, 0.02), &payload, true)
+                .await
+                .unwrap();
+        assert!(revise.is_none(), "needs_revision must escalate to Reasoner");
+
+        let err_judge = SystemOneJsonJudge::new(|_| async {
+            Err(mindcore_spi::SpiError::JudgeFailed("529".into()))
+        });
+        assert!(matches!(
+            crate::ingest::try_judge_ingest_review(&err_judge, &payload, true).await,
+            Err(mindcore_spi::SpiError::JudgeFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_access_fast_path_none_short_circuit_and_non_none_escalation() {
+        let payload = json!({
+            "perspective": { "id": "p1" },
+            "document_head": "Unrelated weather forecast.",
+            "document_tail": ""
+        })
+        .to_string();
+
+        let none_reply = try_judge_ingest_access(&access_judge("none", 0.92, 0.95), &payload)
+            .await
+            .unwrap()
+            .expect("none short-circuit");
+        assert_eq!(
+            none_reply,
+            json!({ "access": "none", "anchors": [], "date_quote": null })
+        );
+
+        let exp_reply = try_judge_ingest_access(&access_judge("experienced", 0.92, 0.95), &payload)
+            .await
+            .unwrap();
+        assert!(
+            exp_reply.is_none(),
+            "non-none access must escalate for verbatim anchors"
+        );
+
+        let weak_comp = try_judge_ingest_access(&access_judge("none", 0.92, 0.05), &payload)
+            .await
+            .unwrap();
+        assert!(
+            weak_comp.is_none(),
+            "weak companion noul must escalate to Reasoner"
+        );
     }
 }
