@@ -6,8 +6,8 @@ This specification defines MindCore's first-class `Judge` capability alongside `
 `Reasoner` (tracking GitHub issue `#53` / local `I-000142`), aligned with Owner rulings `OD-001`
 through `OD-007` in
 [`.agents/decisions/precedents/2027-01-02-judge-role-system-one-and-cascade.md`](../../decisions/precedents/2027-01-02-judge-role-system-one-and-cascade.md)
-and proposed ADR
-[`.agents/adr/proposed/architecture/2027-01-02-judge-role-system-one.md`](../../adr/proposed/architecture/2027-01-02-judge-role-system-one.md).
+and ADR
+[`.agents/adr/implemented/architecture/2027-01-02-judge-role-system-one.md`](../../adr/implemented/architecture/2027-01-02-judge-role-system-one.md).
 
 It specifies:
 
@@ -149,7 +149,7 @@ truth table) and a **generation leg** (`Reasoner`).
 | 3 | `crates/mindcore-spi/src/workflows.rs` (`deliberate_attempt`) | `CognitiveTaskKind::Deliberate` (`mindcore-deliberate-v1`, feature `deliberation`) | Generation | Deferred; future optional pre-gate (`none` vs `promote` screening) only after Wave 1 evaluation. | Full verdict rationale, citations, and `CognitionRecord` synthesis remain on `Reasoner`. |
 | 4a | `crates/mindcore-runtime/src/ingest.rs` (`drive_role_call` extract) | `CognitiveTaskKind::IngestExtract` (`mindcore-source-memory-v1`) | Generation | None. | Permanently on `Reasoner` (extracting anchored text claims). |
 | 4b | `crates/mindcore-runtime/src/ingest.rs` (`drive_role_call` review) | `CognitiveTaskKind::IngestReview` (`mindcore-source-memory-v1`) | Hybrid | Per-claim support and conflict judgment fast-pathing clear `accept` or `reject` (with structured template rationale). | `revise` (rewritten claim text/kind) and uncertain/ambiguous claims. |
-| 5a | `crates/mindcore-runtime/src/ingest/production_step.rs` (`IngestRole::Access`) | `mindcore-perspective-v2` | Hybrid | 5-way `access` Choice pre-classification (`experienced \| learned \| receipt \| own_record \| none`) paired with a companion null-Noul; clear `none` may short-circuit. | Verbatim byte-for-byte `anchors` and `date_quote` extraction for non-`none` documents, plus uncertain cases. |
+| 5a | `crates/mindcore-runtime/src/ingest/production_step.rs` (`IngestRole::Access`) | `mindcore-perspective-v2` | Hybrid | 4-option substantive `access_kind` Choice (`experienced \| learned \| receipt \| own_record`) paired with companion null-`Noul` `any_access_fits`; when `any_access_fits` falls in `JudgeBand::No`, `ChoiceGate::NoApplicableOption` maps to `IngestAccessJudgeOutcome::NoneShortCircuit` (`access: "none"`). | Verbatim byte-for-byte `anchors` and `date_quote` extraction for substantive non-`none` documents, plus uncertain or redline cases. |
 | 5b | `crates/mindcore-runtime/src/ingest/production_step.rs` (`IngestRole::Extractor`) | `mindcore-perspective-v2` | Generation | None. | Permanently on `Reasoner`. |
 | 5c | `crates/mindcore-runtime/src/ingest/production_step.rs` (`IngestRole::Reviewer`, documents) | `mindcore-perspective-v2` | Hybrid | Same as 4b (`accept`/`reject` fast-path). | Same as 4b (`revise` and uncertain items). |
 | 5d | `crates/mindcore-runtime/src/ingest/production_judgment.rs` (`IngestRole::Synthesis`) | `mindcore-perspective-v2` | Generation | None. | Permanently on `Reasoner`. |
@@ -189,8 +189,13 @@ A single scalar `confidence < T` gate is unsafe across System One primitives:
 
 ### Per-Primitive Gate Rules
 
-The initial thresholds below are **starting calibration parameters** (configurable per rule and
-subject to the `L0` calibration gate — never hardcoded as immutable truth):
+The initial thresholds below are **starting calibration parameters** defined in
+`JudgeThresholds::default()` (`crates/mindcore-spi/src/judge.rs`) — configurable per rule and
+subject to the `L0` calibration gate, never hardcoded as immutable truth. In particular, the code
+defaults carry `choice_min_margin_ratio` (`2.0`), `companion_noul_low` / `companion_noul_high`
+(`0.3` / `0.7`), `score_bimodal_edge_mass` (`0.25`), and `redline_trigger_low` (`0.3`); the offline
+fixture `fixtures/judge-eval/stream-v1.json` records starting calibration bounds including a
+stricter `choice_margin_ratio_min` (`2.5`) override for its narrow-margin escalation case.
 
 | Primitive | Routing Rule | Escalation Trigger |
 | --- | --- | --- |
@@ -276,21 +281,24 @@ not transmitted. This prevents recalled memories from echoing back as "new" dura
 ## Zero-Migration Provenance Design (`OD-005`)
 
 No SQLite migration is added (`tooling/migrations/migrations.lock.json` remains unchanged). Audit
-provenance for every `Judge`-assisted decision is written into existing `memory_journal` decision
-markers and `extensions_json` fields as structured JSON containing:
+provenance for every `Judge`-assisted decision is serialized via `JudgeProvenance` into existing
+`memory_journal` decision markers (and `extensions_json` where carried) as structured JSON
+containing:
 
-- `judge_model`: the **resolved versioned ID** returned by `JudgeResponse::model` (never only the
+- `model`: the **resolved versioned ID** returned by `JudgeResponse::model` (never only the
   requested alias).
-- `criteria_digest`: deterministic digest of the composed Layer 1 + Layer 2 + Layer 3
-  `JudgeCriteria` contract.
+- `contract_digest`: deterministic BLAKE3 digest of the composed Layer 1 + Layer 2 + Layer 3
+  `ComposedJudgeCriteria` contract.
 - `usage`: `{ input_tokens, output_tokens }` from `JudgeUsage`.
-- `latency_ms`: client-measured monotonic duration (since wire responses carry no latency field).
-- `routing`: `{ outcome: "settled" | "escalated_reasoner" | "held_pending" | "error", bands: [...], triggered_redlines: [...] }`
-  (storing summarized probability/band diagnostics needed for calibration auditing without widening
-  core schema tables).
-- `fallback_reason`: present when escalated to `Reasoner` or held `Pending` (e.g., `noul_band`,
-  `choice_companion_noul_low`, `choice_margin_low`, `score_bimodal`, `score_boundary_tail`,
-  `redline_triggered`, `generation_required`, `judge_error`).
+- `escalated`: boolean indicating whether the decision escalated beyond direct `Judge` handling.
+- `escalation_reason`: optional string present when escalated to `Reasoner` or held `Pending`.
+- `route`: compact route label (for example `judge_direct`, `judge_redline_escalate`,
+  `judge_escalated_to_reasoner`, `judge_only_pending`, `judge_ingest_access_none`,
+  `judge_ingest_review_accept`, or `judge_ingest_review_reject`).
+- `signals`: compact non-PII probability/band summary per question ID.
+
+Client-side monotonic latency is not present in the System One wire envelope and is measured by the
+caller or outer adapter when tracking `judgment_p95_latency_and_cost_ratio`.
 
 ---
 
@@ -340,4 +348,6 @@ guardrails:
   [`fixtures/judge-eval/stream-v1.json`](../../../fixtures/judge-eval/stream-v1.json) and
   [`fixtures/judge-eval/README.md`](../../../fixtures/judge-eval/README.md).
 - **Wave 2 evaluation harness**: `crates/mindcore-consumer-tests/tests/judge_capability.rs`
-  (planned after Track 1A and Track 1B merge).
+  (exercises `fixtures/judge-eval/stream-v1.json`, `fixtures/promotion-eval/stream-v1.json`, the
+  `2×2` capability matrix, frozen-space/grant/lens/`WriteLint`/CAS guards, `archived`/`fenced`
+  legacy parity, active-space `ingest` Reviewer receipts, and `P3` read-purity counting stubs).

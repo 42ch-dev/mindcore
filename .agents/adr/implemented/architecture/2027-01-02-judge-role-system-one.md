@@ -1,6 +1,6 @@
 # ADR: Add a first-class zero-network `Judge` capability compatible with System One decision models
 
-Status: proposed — Wave 1 specification and core implementation are staged for review; promotion to `implemented/` follows Wave 1 merge and Wave 2 calibration harness delivery
+Status: implemented — Wave 1 specification, core implementation, and Wave 2 calibration harness are implemented; `judge: None` remains the opt-in default until live close-call evaluation clears the `L0` Owner-agreement gate
 Date: 2027-01-02
 
 ## Problem
@@ -26,7 +26,7 @@ Without an explicit architecture decision, four regressions risk creeping in:
 4. Ad-hoc capability setters diverging from `Embedder` / `Reasoner`, or uncalibrated autonomy
    shipping enabled by default (`autonomy.md` `L0`).
 
-## Proposal
+## Decision
 
 Adopt the staged architecture recorded in Owner rulings `OD-001` through `OD-007` (see
 [`.agents/decisions/precedents/2027-01-02-judge-role-system-one-and-cascade.md`](../../../decisions/precedents/2027-01-02-judge-role-system-one-and-cascade.md))
@@ -55,10 +55,11 @@ and specified in
 3. **Hybrid write-workflow legs & strict `P3` purity (`OD-003`).** Split qualified write workflows
    into atomic judgment legs (`Judge` + Rust truth table) and generation legs (`Reasoner`):
    `absorb`/`absorb_pending` action gating (excluding `fragment` and rewriting `update`),
-   `consolidate` cluster pre-gate, `ingest` review `accept`/`reject`, and `ingest` `Access` 5-way
-   pre-classification (plus reserved `CognitiveTaskKind::Rerank` for future explicit non-default
-   use). `recall`, `recall_context`, `search`, `assemble_mind_frame`, and `cognition_read` remain
-   strictly zero-`Judge`.
+   `consolidate` cluster pre-gate, `ingest` review `accept`/`reject`, and `ingest` `Access`
+   pre-classification using four substantive options (`experienced`, `learned`, `receipt`,
+   `own_record`) paired with companion `Noul` `any_access_fits` (plus reserved
+   `CognitiveTaskKind::Rerank` for future explicit non-default use). `recall`, `recall_context`,
+   `search`, `assemble_mind_frame`, and `cognition_read` remain strictly zero-`Judge`.
 4. **Probability-band truth table, `max` safety cascade, and safe judge-only mode (`OD-004`).**
    Reject scalar `confidence < T` gating. Use `Noul` 3-band routing (`< 0.3` / `[0.3, 0.7]` /
    `> 0.7` initial bounds), `Choice` `p_max` + `p_max / p_second` margin + companion null-`Noul`,
@@ -110,7 +111,7 @@ and specified in
 - **Allow `Judge` on default read paths (`recall` / `assemble_mind_frame`).** Enables online
   reranking. Rejected: violates `P3` read purity and deterministic frame assembly.
 
-## Acceptance criteria
+## Consequences / Acceptance Status
 
 - `.agents/specs/architecture/judge-capability.md` defines the System One contract, 2×2 matrix,
   qualified decision-point table, escalation/error rules, typed three-layer `JudgeCriteria`,
@@ -129,6 +130,11 @@ and specified in
   zero-migration provenance, and counting-stub tests prove zero `Judge` calls on `P3` read paths.
 - A runnable documented example (`crates/mindcore-runtime/examples/custom_judge.rs`) passes a
   `SystemOneJsonJudge` into `Mind` and serves a judgment decision plus escalation handling.
+- The consumer calibration and safety harness (`crates/mindcore-consumer-tests/tests/judge_capability.rs`)
+  exercises `fixtures/judge-eval/stream-v1.json`, `fixtures/promotion-eval/stream-v1.json`, the
+  full `2×2` capability matrix, frozen-space/authorization guards, `DomainLens`/`WriteLint`/CAS
+  checks, `archived`/`fenced` legacy parity, active-space `ingest` Reviewer receipts, and `P3`
+  read-purity counting stubs.
 - Before promoting from opt-in `judge: None` to any default autonomous role, a real close-call
   evaluation against Owner rulings achieves `>= 85%` agreement alongside the guardrail bounds in
   the precedent.

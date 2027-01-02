@@ -208,7 +208,7 @@
       "id": "choice_in_domain_clear",
       "category": "choice_companion_noul",
       "workflow_leg": "ingest_access",
-      "notes": "Clear non-none Access classification still delegates verbatim anchors/date_quote extraction to Reasoner.",
+      "notes": "Clear non-none Access classification across 4 substantive options with strong companion Noul `any_access_fits` still delegates verbatim anchors/date_quote extraction to Reasoner.",
       "request": {
         "model": "fixture-judge-resolved-v1",
         "state": {
@@ -217,16 +217,18 @@
           "task_facts": { "requires_verbatim_anchors_if_not_none": true }
         },
         "questions": {
-          "access_applicable": { "type": "noul", "instructions": "Does `candidate.text` match one of the five document access classes?" },
+          "any_access_fits": {
+            "type": "noul",
+            "instructions": "Does `document_window` provide evidence of one of the four substantive access relations (experienced, learned, receipt, own_record) for `perspective`?"
+          },
           "access_kind": {
             "type": "choice",
-            "instructions": "Which access relation describes `candidate.text`?",
+            "instructions": "Which substantive access relation describes `candidate.text`?",
             "criteria": {
               "experienced": "First-hand event directly observed by the holder.",
               "learned": "Fact acquired from a document or external report.",
-              "receipt": "Acknowledgement or transactional confirmation.",
-              "own_record": "Self-authored record or note.",
-              "none": "No relevant access relation applies."
+              "receipt": "A formal record, receipt, message, or artifact held by or involving the perspective holder.",
+              "own_record": "Self-authored record or note."
             }
           }
         }
@@ -234,17 +236,16 @@
       "response": {
         "model": "fixture-judge-resolved-v1",
         "answers": {
-          "access_applicable": { "type": "noul", "noul": 0.94 },
+          "any_access_fits": { "type": "noul", "noul": 0.94 },
           "access_kind": {
             "type": "choice",
             "choice": "learned",
-            "confidence": 0.8625,
+            "confidence": 0.84,
             "probabilities": {
-              "experienced": 0.03,
-              "learned": 0.89,
-              "receipt": 0.02,
-              "own_record": 0.02,
-              "none": 0.04
+              "experienced": 0.04,
+              "learned": 0.88,
+              "receipt": 0.04,
+              "own_record": 0.04
             }
           }
         },
@@ -261,7 +262,7 @@
       "id": "choice_access_none_short_circuit",
       "category": "choice_companion_noul",
       "workflow_leg": "ingest_access",
-      "notes": "High-certainty Access::None needs no verbatim anchors and short-circuits in both modes.",
+      "notes": "Low companion Noul `any_access_fits` = 0.05 over the 4 substantive access options triggers `ChoiceGate::NoApplicableOption`, mapped by `evaluate_ingest_access_judge` to `NoneShortCircuit` (`access: none`) in both modes.",
       "request": {
         "model": "fixture-judge-resolved-v1",
         "state": {
@@ -270,16 +271,18 @@
           "task_facts": { "requires_verbatim_anchors_if_not_none": true }
         },
         "questions": {
-          "access_applicable": { "type": "noul", "instructions": "Does `candidate.text` cleanly classify into one of the five access classes including `none`?" },
+          "any_access_fits": {
+            "type": "noul",
+            "instructions": "Does `document_window` provide evidence of one of the four substantive access relations (experienced, learned, receipt, own_record) for `perspective`?"
+          },
           "access_kind": {
             "type": "choice",
-            "instructions": "Which access relation describes `candidate.text`?",
+            "instructions": "Which substantive access relation describes `candidate.text`?",
             "criteria": {
               "experienced": "First-hand event directly observed by the holder.",
               "learned": "Fact acquired from a document or external report.",
-              "receipt": "Acknowledgement or transactional confirmation.",
-              "own_record": "Self-authored record or note.",
-              "none": "No relevant access relation applies."
+              "receipt": "A formal record, receipt, message, or artifact held by or involving the perspective holder.",
+              "own_record": "Self-authored record or note."
             }
           }
         }
@@ -287,17 +290,16 @@
       "response": {
         "model": "fixture-judge-resolved-v1",
         "answers": {
-          "access_applicable": { "type": "noul", "noul": 0.95 },
+          "any_access_fits": { "type": "noul", "noul": 0.05 },
           "access_kind": {
             "type": "choice",
-            "choice": "none",
-            "confidence": 0.90,
+            "choice": "own_record",
+            "confidence": 0.2,
             "probabilities": {
-              "experienced": 0.01,
-              "learned": 0.02,
-              "receipt": 0.01,
-              "own_record": 0.04,
-              "none": 0.92
+              "experienced": 0.20,
+              "learned": 0.20,
+              "receipt": 0.20,
+              "own_record": 0.40
             }
           }
         },
@@ -314,7 +316,7 @@
       "id": "choice_out_of_domain_companion_low",
       "category": "choice_companion_noul",
       "workflow_leg": "ingest_access",
-      "notes": "Forced Choice pick (p_max = 0.96, conf = 0.94) MUST be ignored when companion Noul = 0.02.",
+      "notes": "Forced Choice pick (p_max = 0.96, exact choice_confidence = 0.9466666666666667) MUST be rejected by `evaluate_choice_gate` as `NoApplicableOption` when companion Noul = 0.02 (never selecting `receipt`). At the generic gate layer this escalates/ignores the forced pick; in `evaluate_ingest_access_judge`, `NoApplicableOption` maps specifically to `NoneShortCircuit` (`access: none`).",
       "request": {
         "model": "fixture-judge-resolved-v1",
         "state": {
@@ -323,14 +325,14 @@
           "task_facts": { "requires_verbatim_anchors_if_not_none": true }
         },
         "questions": {
-          "access_applicable": { "type": "noul", "instructions": "Is `candidate.text` readable and classifiable under the access options?" },
+          "any_access_fits": { "type": "noul", "instructions": "Is `candidate.text` readable and classifiable under the four substantive access options?" },
           "access_kind": {
             "type": "choice",
             "instructions": "Which access relation describes `candidate.text`?",
             "criteria": {
               "experienced": "First-hand event directly observed by the holder.",
               "learned": "Fact acquired from a document or external report.",
-              "receipt": "Acknowledgement or transactional confirmation.",
+              "receipt": "A formal record, receipt, message, or artifact held by or involving the perspective holder.",
               "own_record": "Self-authored record or note."
             }
           }
@@ -339,11 +341,11 @@
       "response": {
         "model": "fixture-judge-resolved-v1",
         "answers": {
-          "access_applicable": { "type": "noul", "noul": 0.02 },
+          "any_access_fits": { "type": "noul", "noul": 0.02 },
           "access_kind": {
             "type": "choice",
             "choice": "receipt",
-            "confidence": 0.9467,
+            "confidence": 0.9466666666666667,
             "probabilities": {
               "experienced": 0.01,
               "learned": 0.02,
@@ -365,7 +367,7 @@
       "id": "choice_p_max_low",
       "category": "choice_companion_noul",
       "workflow_leg": "ingest_access",
-      "notes": "Companion Noul passes (0.91) and margin ratio passes (0.56 / 0.20 = 2.80 >= 2.5), while p_max = 0.56 falls below the 0.70 floor.",
+      "notes": "Companion Noul passes (0.91) and margin ratio passes (0.56 / 0.20 = 2.80 >= 2.5), while p_max = 0.56 falls below the 0.70 floor (exact choice_confidence = 0.4133333333333333).",
       "request": {
         "model": "fixture-judge-resolved-v1",
         "state": {
@@ -374,14 +376,14 @@
           "task_facts": { "requires_verbatim_anchors_if_not_none": true }
         },
         "questions": {
-          "access_applicable": { "type": "noul", "instructions": "Does `candidate.text` match one of the access options?" },
+          "any_access_fits": { "type": "noul", "instructions": "Does `candidate.text` match one of the four substantive access options?" },
           "access_kind": {
             "type": "choice",
             "instructions": "Which access relation describes `candidate.text`?",
             "criteria": {
               "experienced": "First-hand event directly observed by the holder.",
               "learned": "Fact acquired from a document or external report.",
-              "receipt": "Acknowledgement or transactional confirmation.",
+              "receipt": "A formal record, receipt, message, or artifact held by or involving the perspective holder.",
               "own_record": "Self-authored record or note."
             }
           }
@@ -390,11 +392,11 @@
       "response": {
         "model": "fixture-judge-resolved-v1",
         "answers": {
-          "access_applicable": { "type": "noul", "noul": 0.91 },
+          "any_access_fits": { "type": "noul", "noul": 0.91 },
           "access_kind": {
             "type": "choice",
             "choice": "learned",
-            "confidence": 0.4133,
+            "confidence": 0.4133333333333333,
             "probabilities": {
               "experienced": 0.20,
               "learned": 0.56,

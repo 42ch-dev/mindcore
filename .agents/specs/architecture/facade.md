@@ -49,9 +49,15 @@ transaction rather than one transaction across the sweep. `create_record`, `prom
 multi-step `ingest` still require a publisher; publisher-bound `absorb` and `consolidate` with
 `Knowledge`/`Both` require exclusive `ReadWrite`. `deliberate` without a reasoner is refused with
 the workflow's own refusal, while `recall_context` and `absorb` degrade instead (below).
-`MindProviders` carries `embedder`, `reasoner`, `policy_hook`, `lens` and `prompt_extensions`
-(populated via `with_prompt_extension` / `with_prompt_extensions` for validated Layer 3 modular
-prompt composition alongside `DomainLens`). When a `Reasoner` is installed and `policy_hook` is
+`MindProviders` carries `embedder`, `reasoner`, `judge` (opt-in `Option<Arc<dyn Judge>>`,
+defaulting to `None`; see [`judge-capability.md`](judge-capability.md)), `policy_hook`, `lens`
+and `prompt_extensions` (populated via `with_prompt_extension` / `with_prompt_extensions` for
+validated Layer 3 modular prompt composition alongside `DomainLens`). When a `Judge` is supplied,
+qualified write workflows (`absorb` / `absorb_pending`, `consolidate` pre-gate, and `ingest`
+review/`Access`) route atomic judgment legs to `Judge` with fail-closed truth-table escalation and
+zero-migration provenance while read paths (`recall`, `recall_context`, `search`,
+`assemble_mind_frame`, `cognition_read`) perform strictly zero `Judge` calls. When a `Reasoner` is
+installed and `policy_hook` is
 `None`, `SpiMindWorkflows` defaults to `BoundedAutoPolicy` for both `absorb` and `deliberate`;
 hosts wanting human-gated settlement inject `HumanReviewPolicy` explicitly (or compatibility
 wrapper `DefaultPolicy`, which delegates to `HumanReviewPolicy`), returning `Pending` (for
@@ -1072,6 +1078,7 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/src/journal.rs` — `journal_dir`, the crate's one journal publisher.
 - `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
 - `crates/mindcore-consumer-tests/tests/autonomous_memory_promotion.rs` and `fixtures/promotion-eval/stream-v1.json` — the deterministic concept-space synthetic falsifier comparing legacy, lexical-auto, blind auto-promote, and autonomous default arms over public APIs (real-LLM and real-stream baselines remain unverified at this layer).
+- `crates/mindcore-consumer-tests/tests/judge_capability.rs`, `fixtures/judge-eval/stream-v1.json`, and `crates/mindcore-runtime/examples/custom_judge.rs` — the zero-network System One `Judge` consumer evaluation harness, offline calibration/safety fixture, and runnable example ([`judge-capability.md`](judge-capability.md)).
 - `crates/mindcore-consumer-tests/tests/cross_layer_consolidation.rs` and `fixtures/consolidation-eval/stream-v1.json` — the deterministic concept-space falsifier for explicit `consolidate` over public APIs: distillation, supersession, cognition append, Layer 3 composition, `HumanReviewPolicy` hold, escalation, policy rejection, hallucinated citations, Write Lint failure, replay and conflict, revoked grants, `ReadOnly`, pure reads, lexical degrade, record bounds, and target restrictions (real-LLM reasoning quality and real-stream baselines remain unverified at this layer).
 - `crates/mindcore-consumer-tests/tests/f1_bilingual_retrieval.rs` — the hermetic 20-query EN/ZH
   hybrid retrieval journey over documents, Knowledge and memory written through public APIs, with a
