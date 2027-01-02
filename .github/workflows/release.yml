@@ -394,9 +394,19 @@ jobs:
   # Binds the version only after the gate passed: a rejected gate therefore leaves no
   # current-version intent behind, while the reconciliation in `prepare` may already
   # have backfilled an older migration marker.
+  #
+  # `bind` and every downstream job use `always() && !cancelled()` plus an explicit
+  # success check per direct need: a legitimately skipped `semver-crate` on a 0.x
+  # minor bump (Strategy B, empty crate list) must not transitively skip the publish
+  # chain, while any failed direct need must still stop the job.
   bind:
     name: bind
     needs: [prepare, semver-gate]
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.semver-gate.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -437,7 +447,10 @@ jobs:
     # Any SemVer prerelease (`-...`) skips the upload: a registry version is
     # immutable, so a release candidate must not claim one.
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.bind.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -478,7 +491,10 @@ jobs:
     name: publish-base
     needs: [prepare, verify-base]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-base.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -509,7 +525,10 @@ jobs:
     name: verify-spi
     needs: [prepare, publish-base]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-base.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -550,7 +569,10 @@ jobs:
     name: publish-spi
     needs: [prepare, verify-spi]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-spi.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -579,7 +601,10 @@ jobs:
     name: verify-embed
     needs: [prepare, publish-spi]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-spi.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -620,7 +645,10 @@ jobs:
     name: publish-embed
     needs: [prepare, verify-embed]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-embed.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -649,7 +677,10 @@ jobs:
     name: verify-sqlite
     needs: [prepare, publish-spi]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-spi.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -690,7 +721,10 @@ jobs:
     name: publish-sqlite
     needs: [prepare, verify-sqlite]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-sqlite.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -727,7 +761,11 @@ jobs:
     name: tag-sqlite
     needs: [prepare, bind, publish-sqlite]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.bind.result == 'success' &&
+      needs.publish-sqlite.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -763,7 +801,10 @@ jobs:
     name: verify-runtime
     needs: [prepare, tag-sqlite]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.tag-sqlite.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -804,7 +845,10 @@ jobs:
     name: publish-runtime
     needs: [prepare, verify-runtime]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-runtime.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -833,7 +877,10 @@ jobs:
     name: verify-nshm
     needs: [prepare, publish-runtime]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-runtime.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -874,7 +921,10 @@ jobs:
     name: publish-nshm
     needs: [prepare, verify-nshm]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-nshm.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -903,7 +953,11 @@ jobs:
     name: verify-embed-nshm
     needs: [prepare, publish-embed, publish-nshm]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-embed.result == 'success' &&
+      needs.publish-nshm.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -944,7 +998,10 @@ jobs:
     name: publish-embed-nshm
     needs: [prepare, verify-embed-nshm]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-embed-nshm.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -973,7 +1030,11 @@ jobs:
     name: verify-cli
     needs: [prepare, publish-embed, publish-runtime]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.publish-embed.result == 'success' &&
+      needs.publish-runtime.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
@@ -1014,7 +1075,10 @@ jobs:
     name: publish-cli
     needs: [prepare, verify-cli]
     if: >
+      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.verify-cli.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-latest
     permissions:
