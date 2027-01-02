@@ -217,6 +217,7 @@ jobs:
           # stage them all; the compatibility refresh may add or extend nsh-api/.
           git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml crates/*/nsh-api/ \
             apps/mind-viewer/ext/folder-source/Cargo.toml \
+            apps/mind-viewer/ext/library-store/Cargo.toml \
             fixtures/native-shell-consumer/nsh.json \
             fixtures/native-shell-consumer/nsh.lock \
             apps/mind-viewer/nsh.json \

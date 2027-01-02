@@ -4,6 +4,7 @@
   "version": "0.0.1",
   "build": 1,
   "entry": "App.tsx",
+  "icon": "assets/icon.png",
   "dependencies": {
     "mindcore-nshm": {
       "path": "../../crates/mindcore-nshm",
@@ -11,6 +12,10 @@
     },
     "mind-viewer-folder-source": {
       "path": "ext/folder-source",
+      "version": "^0.7.1"
+    },
+    "mind-viewer-library-store": {
+      "path": "ext/library-store",
       "version": "^0.7.1"
     },
     "mindcore-embed-nshm": {

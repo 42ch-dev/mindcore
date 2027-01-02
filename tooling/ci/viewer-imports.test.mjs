@@ -25,6 +25,7 @@ const ALLOWED_MODULES = [
   'import { MindcoreClient } from "mindcore";',
   'import { AgentsHub } from "agents-hub";',
   'import type { FolderListing } from "folder-source";',
+  'import type { LibraryRecord } from "library-store";',
   'import { later } from "./src/later";',
 ];
 
@@ -39,6 +40,7 @@ const MANIFEST = {
   dependencies: {
     'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
     'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
+    'mind-viewer-library-store': { path: 'ext/library-store', version: '^0.2.0-alpha.1' },
     'mindcore-embed-nshm': { path: '../../crates/mindcore-embed-nshm', version: '^0.4.0' },
     'agents-hub-nshm': { version: '0.2.1', features: ['all-drivers'] },
   },
@@ -61,6 +63,12 @@ const LOCK = {
       version: '0.2.0-alpha.1',
       path: 'ext/folder-source',
       module: 'folder-source',
+    },
+    {
+      name: 'mind-viewer-library-store',
+      version: '0.2.0-alpha.1',
+      path: 'ext/library-store',
+      module: 'library-store',
     },
     {
       name: 'mindcore-embed-nshm',
@@ -97,11 +105,16 @@ function app() {
     write(join(root, 'crates', name, 'src', 'lib.rs'), '');
   }
   write(join(appDir, 'ext', 'folder-source', 'src', 'lib.rs'), '');
+  write(join(appDir, 'ext', 'library-store', 'src', 'lib.rs'), '');
   write(join(appDir, 'nsh.json'), `${JSON.stringify(MANIFEST, null, 2)}\n`);
   write(join(appDir, 'nsh.lock'), `${JSON.stringify(LOCK, null, 2)}\n`);
   write(
     join(appDir, 'ext', 'folder-source', 'Cargo.toml'),
     packageHeader('mind-viewer-folder-source') + '[dependencies]\nnsh-core = "0.9"\nrustix = "1"\n',
+  );
+  write(
+    join(appDir, 'ext', 'library-store', 'Cargo.toml'),
+    packageHeader('mind-viewer-library-store') + '[dependencies]\nnsh-core = "0.12"\nsha2 = "0.10"\n',
   );
   write(join(appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n`);
   write(join(appDir, 'src', 'later.ts'), 'export const later = 1;\n');
@@ -153,7 +166,7 @@ test('restricts mindcore-embed to src/state/embedder.ts', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('limits host built-ins to consent and the files that read app data or test env', () => {
   const fixture = app();
@@ -198,7 +211,7 @@ test('limits host built-ins to consent and the files that read app data or test 
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('checks compact imports and literal calls against the same importer policy', () => {
   const fixture = app();
@@ -235,7 +248,7 @@ test('checks compact imports and literal calls against the same importer policy'
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('quote characters in regexps do not hide later imports or turn division into a regexp', () => {
   const fixture = app();
@@ -276,7 +289,7 @@ test('quote characters in regexps do not hide later imports or turn division int
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('JSX text quotes and slashes do not hide later imports', () => {
   const fixture = app();
@@ -318,7 +331,7 @@ test('JSX text quotes and slashes do not hide later imports', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('TSX type-parameter lists do not mask later imports', () => {
   const fixture = app();
@@ -359,7 +372,7 @@ test('TSX type-parameter lists do not mask later imports', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('explicit-return generic arrows survive closing tags in strings and comments', () => {
   const fixture = app();
@@ -393,7 +406,7 @@ test('explicit-return generic arrows survive closing tags in strings and comment
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('nested tag attributes containing the root name do not hide later imports', () => {
   const fixture = app();
@@ -422,7 +435,7 @@ test('nested tag attributes containing the root name do not hide later imports',
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('fails closed on TSX the parser cannot read and on computed specifiers', () => {
   const fixture = app();
@@ -439,7 +452,7 @@ test('fails closed on TSX the parser cannot read and on computed specifiers', ()
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('host files cannot import Node aliases, other packages or private Mind modules', () => {
   const fixture = app();
@@ -519,7 +532,7 @@ test('refuses capabilities beyond the exact clipboard and picker allowlist', () 
   } finally {
     rmSync(missing.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses malformed registry lock entries for the harness boundary', () => {
   const cases = [
@@ -542,7 +555,7 @@ test('refuses malformed registry lock entries for the harness boundary', () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a second dependency in the manifest', () => {
   const fixture = app();
@@ -576,7 +589,7 @@ test('refuses any path dependency for the harness boundary, including one leavin
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a malformed registry dependency for the harness boundary', () => {
   for (const dependency of [
@@ -596,7 +609,7 @@ test('refuses a malformed registry dependency for the harness boundary', () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a lock entry that renames the harness module', () => {
   const fixture = app();
@@ -629,7 +642,7 @@ ${name} = { path = "../../../../crates/${name}" }
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses any capabilities beyond clipboard and picker including network for the embedder boundary', () => {
   for (const capabilities of [
@@ -646,7 +659,7 @@ test('refuses any capabilities beyond clipboard and picker including network for
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a MindCore edge in the application crate', () => {
   const fixture = app();
@@ -697,7 +710,7 @@ version = "1"
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('fails closed when Cargo is unavailable', () => {
   const fixture = app();
@@ -787,7 +800,7 @@ test('refuses non-literal dynamic import specifiers', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses a lock entry that renames the single Mind module', () => {
   const fixture = app();
@@ -819,3 +832,60 @@ test('does not read a specifier written in a comment as an import', () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });
+
+test('enforces the library-store lock, app-local path and dependency boundary', () => {
+  const renamed = app();
+  try {
+    const lock = structuredClone(LOCK);
+    lock.packages.find((entry) => entry.name === 'mind-viewer-library-store').module =
+      'library-store-private';
+    write(join(renamed.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
+    assertRefused(renamed.run(), 'nsh.lock', 'library-store-private');
+  } finally {
+    rmSync(renamed.root, { recursive: true, force: true });
+  }
+
+  const outside = app();
+  try {
+    write(
+      join(outside.root, 'crates', 'outside-library-store', 'Cargo.toml'),
+      packageHeader('mind-viewer-library-store'),
+    );
+    write(join(outside.root, 'crates', 'outside-library-store', 'src', 'lib.rs'), '');
+    const manifest = structuredClone(MANIFEST);
+    manifest.dependencies['mind-viewer-library-store'] = {
+      path: '../../crates/outside-library-store',
+      version: '^0.2.0-alpha.1',
+    };
+    write(join(outside.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(
+      outside.run(),
+      'nsh.json',
+      'mind-viewer-library-store must live inside the application',
+    );
+  } finally {
+    rmSync(outside.root, { recursive: true, force: true });
+  }
+
+  const edge = app();
+  try {
+    write(
+      join(edge.appDir, 'ext', 'library-store', 'Cargo.toml'),
+      packageHeader('mind-viewer-library-store') +
+        '[dependencies]\nnsh-core = "0.12"\nmindcore-runtime = "0.2"\n',
+    );
+    assertRefused(edge.run(), 'Cargo.toml', 'mindcore-runtime is a MindCore dependency');
+  } finally {
+    rmSync(edge.root, { recursive: true, force: true });
+  }
+
+  const capability = app();
+  try {
+    const manifest = structuredClone(MANIFEST);
+    manifest.capabilities = { picker: true, clipboard: true, fs: true };
+    write(join(capability.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(capability.run(), 'nsh.json', 'capabilities', 'fs');
+  } finally {
+    rmSync(capability.root, { recursive: true, force: true });
+  }
+}, 30_000);

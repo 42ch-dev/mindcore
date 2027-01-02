@@ -15,6 +15,7 @@ members = [
     # The Viewer's application-owned Native Shell modules; the app manifest
     # registers them and their tests run with `-p`, as the other non-default members do.
     "apps/mind-viewer/ext/folder-source",
+    "apps/mind-viewer/ext/library-store",
 ]
 # nshm and reference crates build explicitly with `-p`; the knowledge and spoke layers live inside
 # `mindcore-runtime`. A plain `cargo build` stays on default-members.

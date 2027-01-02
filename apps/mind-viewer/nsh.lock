@@ -16,6 +16,12 @@
       "module": "folder-source"
     },
     {
+      "name": "mind-viewer-library-store",
+      "version": "0.7.1",
+      "path": "ext/library-store",
+      "module": "library-store"
+    },
+    {
       "name": "mindcore-embed-nshm",
       "version": "0.7.1",
       "path": "../../crates/mindcore-embed-nshm",

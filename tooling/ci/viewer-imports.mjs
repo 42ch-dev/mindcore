@@ -3,8 +3,8 @@
 // operation goes through the one generated `mindcore` module, harness
 // discovery and execution go through the one generated `agents-hub` module,
 // optional embeddings go through the shared `mindcore-embed` module from its
-// one gateway file, and the app's only other module is its own
-// `folder-source` picker, beside the Native Shell built-ins the runtime
+// one gateway file, and the app's own modules are its `folder-source` picker
+// and `library-store`, beside the Native Shell built-ins the runtime
 // supplies. Only the named files may import the additional host built-ins for
 // consent hashing, the app's data directory, staged test environment reads and
 // the embeddings gateway. No second Mind or harness dependency, no private
@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 const ALLOWED_MODULES = new Set([
   'agents-hub',
   'folder-source',
+  'library-store',
   'mindcore',
   'nsh',
   'nsh/base',
@@ -45,12 +46,13 @@ const HOST_IMPORTERS = new Map([
     join('src', 'intake', 'preview.test.ts'),
   ]],
 ]);
-// The one MindCore registration, the harness boundary and the one
-// application-owned native module, each with the module name the lock must
-// give it. Only the harness boundary admits a crates.io registry dependency.
+// The one MindCore registration, the harness boundary and the application-owned
+// native modules, each with the module name the lock must give it. Only the
+// harness boundary admits a crates.io registry dependency.
 const MODULES = new Map([
   ['mindcore-nshm', 'mindcore'],
   ['mind-viewer-folder-source', 'folder-source'],
+  ['mind-viewer-library-store', 'library-store'],
   ['mindcore-embed-nshm', 'mindcore-embed'],
   ['agents-hub-nshm', 'agents-hub'],
 ]);
@@ -267,9 +269,9 @@ function checkViewer(appDir) {
   const cargoPackages = new Map();
   const fail = (where, message) => violations.push(`${where}: ${message}`);
 
-  // 1. The manifest registers exactly the four modules (mindcore,
-  // folder-source, mindcore-embed, agents-hub), grants exactly the clipboard
-  // and picker capabilities, and nothing else.
+  // 1. The manifest registers exactly the five modules (mindcore,
+  // folder-source, library-store, mindcore-embed, agents-hub), grants exactly
+  // the clipboard and picker capabilities, and nothing else.
   const manifest = readJson(root, 'nsh.json', fail);
   const declared = plainObject(manifest) && plainObject(manifest.dependencies)
     ? manifest.dependencies
@@ -342,7 +344,7 @@ function checkViewer(appDir) {
       if (pkg.name !== name) {
         fail('nsh.json', `${name} path ${dependency.path} carries package ${pkg.name}`);
       }
-      if (module === 'folder-source' && !isInside(root, target)) {
+      if ((module === 'folder-source' || module === 'library-store') && !isInside(root, target)) {
         fail('nsh.json', `${name} must live inside the application`);
       }
     }
@@ -414,7 +416,7 @@ function checkViewer(appDir) {
       }
       fail(
         where,
-        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "mindcore-embed" (only from src/state/embedder.ts) and harness operations use "agents-hub"`,
+        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", libraries "library-store", optional embeddings "mindcore-embed" (only from src/state/embedder.ts) and harness operations use "agents-hub"`,
       );
     };
     const extension = extname(file);
