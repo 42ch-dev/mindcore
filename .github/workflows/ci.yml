@@ -435,7 +435,8 @@ jobs:
           cargo check --locked -p mindcore-embed --features local-embedded
           cargo check --locked -p mindcore-judge --no-default-features
           cargo check --locked -p mindcore-judge --no-default-features --features http
-          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm -p mindcore-judge --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets --no-deps -- -D warnings
+          cargo clippy --locked -p mindcore-judge --all-targets --no-deps -- -D warnings
 
   tooling:
     needs: docs-only
@@ -719,7 +720,7 @@ jobs:
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-nshm --features deliberation --profile ci --config 'profile.ci.junit.path="junit-deliberation.xml"'
       # The embed adapter crates run explicitly even when affected selection
       # narrows a pull request to other packages.
-      - name: Embed and judge adapter tests
+      - name: Embed adapter tests
         if: always() && !cancelled() && matrix.leg != 'shard-2'
         env:
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-embed
