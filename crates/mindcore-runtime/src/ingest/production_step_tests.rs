@@ -510,23 +510,22 @@ async fn frozen_space_blocks_ingest_step_judge_with_zero_calls_and_zero_writes()
 }
 
 fn access_none_judge_json() -> String {
-    let conf = mindcore_spi::choice_confidence(0.95, 5);
+    let conf = mindcore_spi::choice_confidence(0.40, 4);
     json!({
         "model": "jev-1.16.0-test",
         "answers": {
             mindcore_spi::INGEST_ACCESS_Q_KIND: {
                 "type": "choice",
-                "choice": "none",
+                "choice": "own_record",
                 "confidence": conf,
                 "probabilities": {
-                    "experienced": 0.0125,
-                    "learned": 0.0125,
-                    "receipt": 0.0125,
-                    "own_record": 0.0125,
-                    "none": 0.95
+                    "experienced": 0.20,
+                    "learned": 0.20,
+                    "receipt": 0.20,
+                    "own_record": 0.40
                 }
             },
-            mindcore_spi::INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": 0.96 },
+            mindcore_spi::INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": 0.05 },
             mindcore_spi::INGEST_ACCESS_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
             mindcore_spi::INGEST_ACCESS_L2_AMBIGUITY_REDLINE: { "type": "noul", "noul": 0.01 }
         },
