@@ -25,9 +25,9 @@
 //! Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 //!
 //! - `absorb` / `absorb-pending` / `consolidate` and `mind_absorb` / `mind_absorb_pending` /
-//!   `mind_consolidate` are advertised only when a `Reasoner` is installed.
+//!   `mind_consolidate` are advertised when a `Reasoner` or System One `Judge` is installed.
 //! - `deliberate` / `mind_deliberate` are advertised only when a `Reasoner` is installed and the
-//!   `deliberation` Cargo feature is enabled.
+//!   `deliberation` Cargo feature is enabled (`Judge` alone never unlocks them).
 //! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context`, hybrid
 //!   query-vector retrieval in `frame`, and hybrid admitted document `search`; without one,
 //!   `search` falls back to lexical ranking.

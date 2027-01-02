@@ -1,7 +1,8 @@
 /// Embedded self-description returned verbatim by `mindcore --skill`.
 pub const SKILL_MD: &str = include_str!("../SKILL.md");
 
-/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner`.
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` or
+/// System One `Judge`.
 pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
 
 /// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` with the
@@ -88,8 +89,9 @@ pub const TOOL_ESCALATION_DISMISS: &str = "mind_escalation_dismiss";
 pub const TOOL_RETENTION_STATS: &str = "mind_retention_stats";
 pub const TOOL_RETENTION_COMPACT: &str = "mind_retention_compact";
 
-/// Capability-gated MCP tool names: advertised only when the composed binary installs the
-/// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
+/// Capability-gated MCP tool names: advertised when the composed binary installs the matching
+/// provider (`Reasoner` or System One `Judge` for absorb/consolidate; `mind_deliberate` requires a
+/// `Reasoner` plus the `deliberation` feature).
 pub const TOOL_ABSORB: &str = "mind_absorb";
 pub const TOOL_ABSORB_PENDING: &str = "mind_absorb_pending";
 pub const TOOL_CONSOLIDATE: &str = "mind_consolidate";

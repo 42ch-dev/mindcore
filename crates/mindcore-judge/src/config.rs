@@ -186,10 +186,29 @@ impl SystemOneHttpConfig {
             return Err(HttpJudgeError::InvalidEndpoint);
         }
         let endpoint = self.endpoint.trim();
-        if endpoint.is_empty()
-            || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
-            || endpoint.chars().any(char::is_whitespace)
-        {
+        let rest = endpoint
+            .strip_prefix("http://")
+            .or_else(|| endpoint.strip_prefix("https://"))
+            .ok_or(HttpJudgeError::InvalidEndpoint)?;
+        if endpoint.chars().any(char::is_whitespace) {
+            return Err(HttpJudgeError::InvalidEndpoint);
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() || authority.contains('@') {
+            return Err(HttpJudgeError::InvalidEndpoint);
+        }
+        let host = if let Some(ipv6) = authority.strip_prefix('[') {
+            let (addr, tail) = ipv6
+                .split_once(']')
+                .ok_or(HttpJudgeError::InvalidEndpoint)?;
+            if !tail.is_empty() && !tail.starts_with(':') {
+                return Err(HttpJudgeError::InvalidEndpoint);
+            }
+            addr
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        if host.is_empty() {
             return Err(HttpJudgeError::InvalidEndpoint);
         }
         if let Some(model) = self.default_model.as_deref() {
@@ -256,5 +275,38 @@ mod tests {
         assert_eq!(policy.backoff_for(10, None), Duration::from_secs(2));
         assert_eq!(policy.backoff_for(0, Some(1)), Duration::from_secs(1));
         assert_eq!(policy.backoff_for(0, Some(99)), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn validate_basic_rejects_missing_host_and_credentials() {
+        for bad in [
+            "https://",
+            "http://?model=jev-1.16.0",
+            "https:///v1/systemone",
+            "http://:8080/v1/systemone",
+            "https://user:pass@example.com/v1/systemone",
+            "https://[::1/v1/systemone",
+        ] {
+            let cfg = SystemOneHttpConfig {
+                endpoint: bad.to_owned(),
+                ..SystemOneHttpConfig::default()
+            };
+            assert_eq!(
+                cfg.validate_basic(),
+                Err(HttpJudgeError::InvalidEndpoint),
+                "expected InvalidEndpoint for {bad}"
+            );
+        }
+        for good in [
+            "https://api.typesafe.ai/v1/systemone",
+            "http://127.0.0.1:8080/v1/systemone",
+            "http://[::1]:8080/v1/systemone",
+        ] {
+            let cfg = SystemOneHttpConfig {
+                endpoint: good.to_owned(),
+                ..SystemOneHttpConfig::default()
+            };
+            assert_eq!(cfg.validate_basic(), Ok(()), "expected Ok for {good}");
+        }
     }
 }
