@@ -219,6 +219,8 @@ interface HostScript {
   answer?: (request: RoleFrameRequest, callId: string | undefined) => string | Error | "hang";
   /** Called once a prompt is requested, before its turn resolves. */
   afterPrompt?: () => void;
+  /** Calls the host's onWritten as soon as the prompt is accepted. */
+  written?: boolean;
   structured?: StructuredShotTarget;
   harness?: string;
   withCancel?: boolean;
@@ -257,10 +259,11 @@ function scriptedHost(script: HostScript): ScriptedHost {
       }
       return { ...value };
     },
-    async prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn> {
+    async prompt(request: RoleFrameRequest, callId?: string, onWritten?: () => void): Promise<HostTurn> {
       frames.push(request);
       callIds.push(callId);
       script.afterPrompt?.();
+      if (script.written === true) onWritten?.();
       const reply = script.answer?.(request, callId) ?? JSON.stringify(ABSORB_VERDICT);
       if (reply instanceof Error) {
         throw reply;
@@ -1053,7 +1056,8 @@ test("an aborted signal cancels the host, answers the pending call with a failur
   });
   expect(outcome.kind).toBe("cancelled");
   if (outcome.kind === "cancelled") {
-    expect(outcome.message.length > 0).toBe(true);
+    expect(outcome.written).toBe(false);
+    expect(outcome.message).toBe(selfLoopCauseMessage("cancelled"));
     expectSanitized(outcome.message);
   }
   expect(host.frames.length).toBe(0);
@@ -1093,6 +1097,7 @@ test("an abort during an in-flight role call cancels the host, answers the pendi
   const host = scriptedHost({
     harness: "omp",
     answer: () => "hang",
+    written: true,
     afterPrompt: () => queueMicrotask(() => controller.abort()),
   });
   const outcome: SelfLoopOutcome = await runSelfLoop({
@@ -1108,7 +1113,9 @@ test("an abort during an in-flight role call cancels the host, answers the pendi
   });
   expect(outcome.kind).toBe("cancelled");
   if (outcome.kind === "cancelled") {
-    expect(outcome.message).toBe(selfLoopCauseMessage("cancelled"));
+    expect(outcome.written).toBe(true);
+    expect(outcome.message).toBe("已取消本次运行；请求已经发出，已写入的结果以 Mind 当前内容为准。");
+    expect(outcome.message.includes("没有发送新的内容")).toBe(false);
     expectSanitized(outcome.message);
   }
   expect(host.frames.length).toBe(1);

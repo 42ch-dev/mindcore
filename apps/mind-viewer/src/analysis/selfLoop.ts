@@ -91,7 +91,7 @@ export type SelfLoopOutcome =
       written: boolean;
       delivery: Delivery;
     }
-  | { kind: "cancelled"; message: string }
+  | { kind: "cancelled"; message: string; written: boolean }
   | { kind: "refused"; cause: SelfLoopCause; message: string };
 
 export interface SelfLoopRunOptions {
@@ -131,6 +131,8 @@ const CAUSE_MESSAGES: Readonly<Record<SelfLoopCause, string>> = {
   reclaim_failed: "无法确认运行会话已正确回收，请检查当前状态后再试。",
   failed: "运行过程中出现错误，本次未完成。",
 };
+
+const CANCELLED_AFTER_WRITE_MESSAGE = "已取消本次运行；请求已经发出，已写入的结果以 Mind 当前内容为准。";
 
 export function selfLoopCauseMessage(cause: SelfLoopCause): string {
   return CAUSE_MESSAGES[cause];
@@ -310,19 +312,35 @@ async function finishActiveRun(
   }
 }
 
+type AbortAnswer = { kind: "aborted"; written: boolean };
+
 async function answerWithAbort(
   host: TurnHost,
   request: RoleRequest,
   deadlineMs: number | undefined,
   signal: AbortSignal | undefined,
-): Promise<TurnResult | "aborted"> {
+): Promise<TurnResult | AbortAnswer> {
   if (signal === undefined) return answerRequest(host, request, deadlineMs);
-  if (signal.aborted) return "aborted";
-  const { promise: aborted, resolve } = Promise.withResolvers<"aborted">();
-  const onAbort = () => resolve("aborted");
+  if (signal.aborted) return { kind: "aborted", written: false };
+  let written = false;
+  const cancel = host.cancel?.bind(host);
+  const tracked: TurnHost = {
+    ...(host.harness === undefined ? {} : { harness: host.harness }),
+    ...(host.structured === undefined ? {} : { structured: host.structured }),
+    prepare: () => host.prepare(),
+    prompt: (frame, callId, onWritten) =>
+      host.prompt(frame, callId, () => {
+        written = true;
+        onWritten?.();
+      }),
+    ...(cancel === undefined ? {} : { cancel: () => cancel() }),
+    close: () => host.close(),
+  };
+  const { promise: aborted, resolve } = Promise.withResolvers<AbortAnswer>();
+  const onAbort = () => resolve({ kind: "aborted", written });
   signal.addEventListener("abort", onAbort, { once: true });
   try {
-    return await Promise.race([answerRequest(host, request, deadlineMs), aborted]);
+    return await Promise.race([answerRequest(tracked, request, deadlineMs), aborted]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -372,7 +390,7 @@ async function drive(options: SelfLoopRunOptions): Promise<SelfLoopOutcome> {
 
     if (options.signal?.aborted) {
       await finishActiveRun(options, request.callId, "cancelled");
-      return { kind: "cancelled", message: selfLoopCauseMessage("cancelled") };
+      return { kind: "cancelled", written: false, message: selfLoopCauseMessage("cancelled") };
     }
 
     const current = await readHostTarget(host);
@@ -400,9 +418,11 @@ async function drive(options: SelfLoopRunOptions): Promise<SelfLoopOutcome> {
     };
     const answered = await answerWithAbort(host, roleRequest, options.deadlineMs, options.signal);
 
-    if (answered === "aborted") {
+    if (answered.kind === "aborted") {
       await finishActiveRun(options, request.callId, "cancelled");
-      return { kind: "cancelled", message: selfLoopCauseMessage("cancelled") };
+      return answered.written
+        ? { kind: "cancelled", written: true, message: CANCELLED_AFTER_WRITE_MESSAGE }
+        : { kind: "cancelled", written: false, message: selfLoopCauseMessage("cancelled") };
     }
     if (answered.kind !== "reply") {
       if (answered.kind === "destination_changed" || answered.kind === "upstream_changed") {
