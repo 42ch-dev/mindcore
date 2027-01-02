@@ -673,6 +673,82 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 
+  verify-judge:
+    name: verify-judge
+    needs: [prepare, publish-spi]
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.publish-spi.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
+
+      - name: Verify mindcore-judge
+        run: ./tooling/release/verify-crate.sh mindcore-judge
+
+  publish-judge:
+    name: publish-judge
+    needs: [prepare, verify-judge]
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.verify-judge.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-judge
+        run: ./tooling/release/publish-crate.sh mindcore-judge
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
   verify-sqlite:
     name: verify-sqlite
     needs: [prepare, publish-spi]
@@ -1119,6 +1195,7 @@ jobs:
       - publish-base
       - publish-spi
       - publish-embed
+      - publish-judge
       - publish-sqlite
       - publish-runtime
       - publish-nshm
@@ -1132,6 +1209,7 @@ jobs:
       needs.bind.result == 'success' &&
       (contains(needs.prepare.outputs.version, '-') ||
        (needs.publish-embed.result == 'success' &&
+        needs.publish-judge.result == 'success' &&
         needs.publish-nshm.result == 'success' &&
         needs.publish-embed-nshm.result == 'success' &&
         needs.publish-cli.result == 'success'))

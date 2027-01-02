@@ -402,7 +402,7 @@ jobs:
       # The embed adapter crates are outer runtime adapters: no core crate may
       # depend on them or on an HTTP/TLS client, and each adapter's features
       # must build on its own.
-      - name: Core crates stay free of embed and HTTP dependencies
+      - name: Core crates stay free of embed, judge and HTTP dependencies
         env:
           SQLX_OFFLINE: "true"
         run: |
@@ -417,23 +417,25 @@ jobs:
           for crate in mindcore-base mindcore-spi mindcore-sqlite mindcore-runtime mindcore-nshm mindcore-cli; do
             tree="$(cargo tree --locked -p "$crate" -e normal)" || exit 1
             assert_absent \
-              "$crate closure must not contain mindcore-embed, mindcore-embed-nshm, ureq, reqwest, hyper or rustls" \
-              "mindcore-embed-nshm|mindcore-embed|ureq|reqwest|hyper|rustls" \
+              "$crate closure must not contain mindcore-embed, mindcore-embed-nshm, mindcore-judge, ureq, reqwest, hyper or rustls" \
+              "mindcore-embed-nshm|mindcore-embed|mindcore-judge|ureq|reqwest|hyper|rustls" \
               "$tree"
           done
-      - name: Check and lint the embed adapter crates
+      - name: Check and lint the embed and judge adapter crates
         env:
           SQLX_OFFLINE: "true"
         run: |
           set -euo pipefail
-          # The default-feature builds of both crates are covered by the clippy
-          # invocation below; every other unique feature combination is checked
-          # explicitly here.
+          # The default-feature builds of the adapter crates are covered by the
+          # clippy invocation below; every other unique feature combination is
+          # checked explicitly here.
           cargo check --locked -p mindcore-embed --no-default-features
           cargo check --locked -p mindcore-embed --no-default-features --features http
           cargo check --locked -p mindcore-embed --no-default-features --features local-discover
           cargo check --locked -p mindcore-embed --features local-embedded
-          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets --no-deps -- -D warnings
+          cargo check --locked -p mindcore-judge --no-default-features
+          cargo check --locked -p mindcore-judge --no-default-features --features http
+          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm -p mindcore-judge --all-targets --no-deps -- -D warnings
 
   tooling:
     needs: docs-only
@@ -717,14 +719,14 @@ jobs:
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-nshm --features deliberation --profile ci --config 'profile.ci.junit.path="junit-deliberation.xml"'
       # The embed adapter crates run explicitly even when affected selection
       # narrows a pull request to other packages.
-      - name: Embed adapter tests
+      - name: Embed and judge adapter tests
         if: always() && !cancelled() && matrix.leg != 'shard-2'
         env:
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-embed
           CI_TEST_TIMEOUT_SECONDS: "600"
           SQLX_OFFLINE: "true"
         run: |
-          bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-embed -p mindcore-embed-nshm --profile ci --config 'profile.ci.junit.path="junit-embed.xml"'
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-embed -p mindcore-embed-nshm -p mindcore-judge --profile ci --config 'profile.ci.junit.path="junit-embed.xml"'
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
       # after a nextest failure (a red test must still show doctest results). The
