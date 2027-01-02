@@ -391,7 +391,7 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
             let target_id = session.judge_target_id(request);
-            for prov in &provenances {
+            for (call_index, prov) in provenances.iter().enumerate() {
                 if let Err(error) = crate::ingest::record_ingest_judge_provenance(
                     &session.authority.connection,
                     &session.space_id,
@@ -399,6 +399,7 @@ impl Mind {
                     &session.requester,
                     &session.run.run_id,
                     &target_id,
+                    call_index,
                     prov,
                 )
                 .await
@@ -946,7 +947,7 @@ impl<'a> Session<'a> {
                 let encoded = serde_json::to_string(value)
                     .map_err(|_| internal_reject("the access decision is not representable"))?;
                 let digest = lift(jcs_sha256_hex(value))?;
-                sqlx::query(
+                let written = sqlx::query(
                     "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
                      WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
                        AND access_json IS NULL AND access_digest IS NULL \
@@ -970,6 +971,13 @@ impl<'a> Session<'a> {
                 .map_err(|error| {
                     internal_reject(format!("access checkpoint write failed: {error}"))
                 })?;
+                if written.rows_affected() != 1 {
+                    return Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the document's access reply is already journaled".to_owned(),
+                        details: None,
+                    });
+                }
                 Ok(())
             }
             IngestRole::Reviewer if request.document_id.is_some() => {
@@ -988,12 +996,15 @@ impl<'a> Session<'a> {
                     .map_err(|_| internal_reject("the reviewer reply is not representable"))?;
                 let digest = lift(jcs_sha256_hex(value))?;
                 let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
-                sqlx::query(
-                    "UPDATE ingest_chunks SET reviewer_output = ?, reviewer_digest = ?, updated_at = ? \
-                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ?",
+                let written = sqlx::query(
+                    "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
+                     state = ?, reason = NULL, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+                       AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
                 )
                 .bind(&output)
                 .bind(&digest)
+                .bind(mindcore_sqlite::ingest::STATE_REVIEWING)
                 .bind(&now)
                 .bind(&space)
                 .bind(&requester)
@@ -1004,6 +1015,13 @@ impl<'a> Session<'a> {
                 .map_err(|error| {
                     internal_reject(format!("reviewer checkpoint write failed: {error}"))
                 })?;
+                if written.rows_affected() != 1 {
+                    return Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the chunk's reviewer reply is already journaled".to_owned(),
+                        details: None,
+                    });
+                }
                 Ok(())
             }
             _ => {
@@ -1955,23 +1973,37 @@ async fn verify_ingest_write_admission(
         None => return Err(internal_reject("the Mind's space could not be read")),
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let live_grant: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM memory_grants \
+    let grant_caps: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT subject_id, capabilities_json FROM memory_grants \
          WHERE space_id = ?1 AND principal_id = ?2 \
            AND revoked_at IS NULL \
-           AND (expires_at IS NULL OR expires_at > ?3) \
-         LIMIT 1",
+           AND (expires_at IS NULL OR expires_at > ?3)",
     )
     .bind(space_id)
     .bind(requester)
     .bind(&now)
-    .fetch_optional(&mut ***transaction)
+    .fetch_all(&mut ***transaction)
     .await
     .map_err(|error| internal_reject(format!("grant admission read failed: {error}")))?;
-    if live_grant.is_none() {
+    let covers = |cap: &str| {
+        grant_caps.iter().any(|(grant_subject, caps_raw)| {
+            let subject_ok = match grant_subject.as_deref() {
+                None => true,
+                Some(s) => !subject_id.is_empty() && s == subject_id,
+            };
+            if !subject_ok {
+                return false;
+            }
+            serde_json::from_str::<Vec<String>>(caps_raw)
+                .is_ok_and(|caps| caps.iter().any(|c| c == cap))
+        })
+    };
+    if !(covers("knowledge_read") && covers("knowledge_write")) {
         return Err(SpokeReject {
             code: SpokeRejectCode::NotAuthorized,
-            message: format!("principal {requester} holds no live grant in space {space_id}"),
+            message: format!(
+                "principal {requester} lacks live knowledge_read/knowledge_write grants in space {space_id}"
+            ),
             details: None,
         });
     }
@@ -1984,12 +2016,14 @@ async fn verify_ingest_write_admission(
         .fetch_optional(&mut ***transaction)
         .await
         .map_err(|error| internal_reject(format!("subject fence read failed: {error}")))?;
-        if matches!(subject_status.as_deref(), Some("fenced")) {
-            return Err(SpokeReject {
-                code: SpokeRejectCode::NotAuthorized,
-                message: format!("subject {subject_id} is fenced in space {space_id}"),
-                details: None,
-            });
+        if let Some(status) = subject_status.as_deref() {
+            if status != "active" {
+                return Err(SpokeReject {
+                    code: SpokeRejectCode::NotAuthorized,
+                    message: format!("subject {subject_id} is {status} in space {space_id}"),
+                    details: None,
+                });
+            }
         }
     }
     Ok(())

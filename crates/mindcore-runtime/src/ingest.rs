@@ -3506,6 +3506,11 @@ fn drive_role_call(
 
 /// Persist zero-migration `OD-005` judge provenance for an `ingest` decision inside
 /// `memory_journal` (`op = "mindcore.judge.decision"`, `receipt_id = "jdg_<blake3 24hex>"`).
+///
+/// `call_index` distinguishes multiple Judge calls targeting the same chunk and route
+/// (e.g. multiple claims in one chunk sharing `"judge_ingest_review_accept"`), while
+/// preserving exact idempotency on replay.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_ingest_judge_provenance(
     connection: &ConnectionHandle,
     space_id: &str,
@@ -3513,13 +3518,14 @@ pub(crate) async fn record_ingest_judge_provenance(
     requester: &str,
     run_id: &str,
     target_id: &str,
+    call_index: usize,
     provenance: &JudgeProvenance,
 ) -> Result<(), SpiError> {
     let space = SpaceId::new(space_id.to_owned());
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let digest = blake3::hash(
         format!(
-            "{space_id}:{subject_id}:{run_id}:{target_id}:{}:{}",
+            "{space_id}:{subject_id}:{run_id}:{target_id}:{call_index}:{}:{}",
             provenance.model, provenance.route
         )
         .as_bytes(),
@@ -3674,7 +3680,7 @@ fn drive_role_call_with_judge(
         let reply = match try_judge_ingest_review(judge.as_ref(), &payload, false).await {
             Ok(Some((value, provenances))) => {
                 if let Some(ctx) = judge_prov {
-                    for prov in &provenances {
+                    for (call_index, prov) in provenances.iter().enumerate() {
                         if let Err(err) = record_ingest_judge_provenance(
                             &ctx.connection,
                             &ctx.space_id,
@@ -3682,6 +3688,7 @@ fn drive_role_call_with_judge(
                             &ctx.requester,
                             &ctx.run_id,
                             &chunk_id,
+                            call_index,
                             prov,
                         )
                         .await

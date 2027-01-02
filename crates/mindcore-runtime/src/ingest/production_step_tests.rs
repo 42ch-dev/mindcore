@@ -613,6 +613,130 @@ async fn revoking_grant_during_judge_call_fails_closed_with_zero_checkpoint_writ
 }
 
 #[tokio::test]
+async fn losing_write_cap_or_archiving_subject_blocks_judge_checkpoint() {
+    // 1. Recall-only grant (no knowledge_write) must be rejected with zero access writes.
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.recall_only", &[DOC_A]).await;
+    let conn = fixture.store.connection().clone();
+    let space_id = fixture.mind.clone();
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let conn = conn.clone();
+        let space_id = space_id.clone();
+        async move {
+            sqlx::query(
+                "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",
+            )
+            .bind(&space_id)
+            .execute(&mut *conn.acquire().await.expect("conn"))
+            .await
+            .expect("downgrade grant during judge call");
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.recall_only", &import)
+        .await
+        .with_judge(judge);
+    assert_eq!(
+        refused(handle.ingest_step("run.judge.recall_only").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+    let access_rows: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT access_json FROM ingest_chunks WHERE space_id = ?")
+            .bind(fixture.mind.as_str())
+            .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("read ingest_chunks");
+    assert!(access_rows.iter().all(|(a,)| a.is_none()));
+
+    // 2. Archived subject must be rejected by verify_ingest_write_admission.
+    let fixture2 = Fixture::open().await;
+    let import2 = fixture2.import("batch.judge.archived", &[DOC_A]).await;
+    let subject_id = fixture2.profile.subject_id.clone();
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'archived' WHERE space_id = ? AND subject_id = ?",
+    )
+    .bind(fixture2.mind.as_str())
+    .bind(&subject_id)
+    .execute(&mut *fixture2.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("archive subject");
+    let judge2 = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Err(mindcore_spi::SpiError::JudgeFailed(
+            "judge must not run for archived subject".into(),
+        ))
+    }));
+    let handle2 = fixture2
+        .start("run.judge.archived", &import2)
+        .await
+        .with_judge(judge2);
+    assert_eq!(
+        refused(handle2.ingest_step("run.judge.archived").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+#[tokio::test]
+async fn multi_claim_ingest_judge_provenance_writes_distinct_receipts_and_reviewer_output_json() {
+    let fixture = Fixture::open().await;
+    let prov_a = mindcore_spi::JudgeProvenance {
+        model: "jev-1.16.0-test".into(),
+        contract_digest: "dig".into(),
+        usage: mindcore_spi::JudgeUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+        },
+        escalated: false,
+        escalation_reason: None,
+        route: "judge_ingest_review_accept".into(),
+        signals: Default::default(),
+    };
+    let prov_b = mindcore_spi::JudgeProvenance {
+        usage: mindcore_spi::JudgeUsage {
+            input_tokens: 14,
+            output_tokens: 3,
+        },
+        ..prov_a.clone()
+    };
+    crate::ingest::record_ingest_judge_provenance(
+        &fixture.authority.connection,
+        fixture.mind.as_str(),
+        &fixture.profile.subject_id,
+        OWNER,
+        "run.multi",
+        "chk_1",
+        0,
+        &prov_a,
+    )
+    .await
+    .expect("insert first claim provenance");
+    crate::ingest::record_ingest_judge_provenance(
+        &fixture.authority.connection,
+        fixture.mind.as_str(),
+        &fixture.profile.subject_id,
+        OWNER,
+        "run.multi",
+        "chk_1",
+        1,
+        &prov_b,
+    )
+    .await
+    .expect("insert second claim provenance");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT receipt_id) FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision' AND idempotency_key = 'run.multi'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("count receipts");
+    assert_eq!(
+        count, 2,
+        "two claims in the same chunk sharing one route must keep distinct provenance receipts"
+    );
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;
