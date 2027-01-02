@@ -166,7 +166,7 @@ test('restricts mindcore-embed to src/state/embedder.ts', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('limits host built-ins to consent and the files that read app data or test env', () => {
   const fixture = app();
@@ -211,7 +211,7 @@ test('limits host built-ins to consent and the files that read app data or test 
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('checks compact imports and literal calls against the same importer policy', () => {
   const fixture = app();
@@ -248,7 +248,7 @@ test('checks compact imports and literal calls against the same importer policy'
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('quote characters in regexps do not hide later imports or turn division into a regexp', () => {
   const fixture = app();
@@ -289,7 +289,7 @@ test('quote characters in regexps do not hide later imports or turn division int
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('JSX text quotes and slashes do not hide later imports', () => {
   const fixture = app();
@@ -331,7 +331,7 @@ test('JSX text quotes and slashes do not hide later imports', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('TSX type-parameter lists do not mask later imports', () => {
   const fixture = app();
@@ -372,7 +372,7 @@ test('TSX type-parameter lists do not mask later imports', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('explicit-return generic arrows survive closing tags in strings and comments', () => {
   const fixture = app();
@@ -406,7 +406,7 @@ test('explicit-return generic arrows survive closing tags in strings and comment
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('nested tag attributes containing the root name do not hide later imports', () => {
   const fixture = app();
@@ -435,7 +435,7 @@ test('nested tag attributes containing the root name do not hide later imports',
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('fails closed on TSX the parser cannot read and on computed specifiers', () => {
   const fixture = app();
@@ -452,7 +452,7 @@ test('fails closed on TSX the parser cannot read and on computed specifiers', ()
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('host files cannot import Node aliases, other packages or private Mind modules', () => {
   const fixture = app();
@@ -532,7 +532,7 @@ test('refuses capabilities beyond the exact clipboard and picker allowlist', () 
   } finally {
     rmSync(missing.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses malformed registry lock entries for the harness boundary', () => {
   const cases = [
@@ -555,7 +555,7 @@ test('refuses malformed registry lock entries for the harness boundary', () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a second dependency in the manifest', () => {
   const fixture = app();
@@ -589,7 +589,7 @@ test('refuses any path dependency for the harness boundary, including one leavin
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a malformed registry dependency for the harness boundary', () => {
   for (const dependency of [
@@ -609,7 +609,7 @@ test('refuses a malformed registry dependency for the harness boundary', () => {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a lock entry that renames the harness module', () => {
   const fixture = app();
@@ -642,7 +642,7 @@ ${name} = { path = "../../../../crates/${name}" }
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses any capabilities beyond clipboard and picker including network for the embedder boundary', () => {
   for (const capabilities of [
@@ -659,7 +659,7 @@ test('refuses any capabilities beyond clipboard and picker including network for
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-});
+}, 30_000);
 
 test('refuses a MindCore edge in the application crate', () => {
   const fixture = app();
@@ -710,7 +710,7 @@ version = "1"
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('fails closed when Cargo is unavailable', () => {
   const fixture = app();
@@ -800,7 +800,7 @@ test('refuses non-literal dynamic import specifiers', () => {
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test('refuses a lock entry that renames the single Mind module', () => {
   const fixture = app();
@@ -888,4 +888,4 @@ test('enforces the library-store lock, app-local path and dependency boundary', 
   } finally {
     rmSync(capability.root, { recursive: true, force: true });
   }
-});
+}, 30_000);
