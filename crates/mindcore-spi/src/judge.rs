@@ -2462,9 +2462,7 @@ mod tests {
         let thresholds = JudgeThresholds::default();
 
         match criteria.questions.get(INGEST_ACCESS_Q_KIND) {
-            Some(JudgeQuestion::Choice {
-                criteria: opts, ..
-            }) => {
+            Some(JudgeQuestion::Choice { criteria: opts, .. }) => {
                 assert_eq!(opts.len(), 4);
                 assert!(!opts.contains_key("none"));
                 for expected in ["experienced", "learned", "receipt", "own_record"] {
@@ -2510,8 +2508,12 @@ mod tests {
 
         // Low companion Noul maps to NoneShortCircuit even if Choice strongly favors one option.
         assert_eq!(
-            evaluate_ingest_access_judge(&criteria, &make_resp("receipt", 0.92, 0.05, 0.01), &thresholds)
-                .unwrap(),
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("receipt", 0.92, 0.05, 0.01),
+                &thresholds
+            )
+            .unwrap(),
             IngestAccessJudgeOutcome::NoneShortCircuit
         );
         // Strong companion Noul + clear substantive choice escalates with predicted_access.
@@ -2525,8 +2527,12 @@ mod tests {
         ));
         // Uncertain companion Noul escalates with predicted_access: None.
         assert!(matches!(
-            evaluate_ingest_access_judge(&criteria, &make_resp("learned", 0.88, 0.50, 0.01), &thresholds)
-                .unwrap(),
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("learned", 0.88, 0.50, 0.01),
+                &thresholds
+            )
+            .unwrap(),
             IngestAccessJudgeOutcome::EscalateToReasoner {
                 predicted_access: None,
                 ..
@@ -2534,8 +2540,12 @@ mod tests {
         ));
         // Ambiguity redline overrides low companion Noul (max-rule safety cascade).
         assert!(matches!(
-            evaluate_ingest_access_judge(&criteria, &make_resp("receipt", 0.92, 0.05, 0.55), &thresholds)
-                .unwrap(),
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("receipt", 0.92, 0.05, 0.55),
+                &thresholds
+            )
+            .unwrap(),
             IngestAccessJudgeOutcome::EscalateToReasoner {
                 predicted_access: None,
                 ..
