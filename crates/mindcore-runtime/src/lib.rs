@@ -155,6 +155,28 @@ pub use mindcore_spi::{
     DocumentRef, PolicyDecision, PolicyHook, Reasoner, SearchHit, SectionHandle, SettlementDraft,
     SpiError, StructuredReasonRequest,
 };
+// The System One `Judge` capability contract and closure bridge re-exported for hosts.
+#[cfg(feature = "spoke")]
+pub use mindcore_spi::{
+    builtin_judge_absorb_modules, check_redlines, compose_absorb_judge_criteria,
+    compose_consolidate_judge_criteria, compose_ingest_access_judge_criteria,
+    compose_ingest_review_judge_criteria, evaluate_absorb_judge, evaluate_choice_gate,
+    evaluate_consolidate_judge, evaluate_ingest_access_judge, evaluate_ingest_review_judge,
+    evaluate_noul_band, evaluate_score_gate, is_score_bimodal, noul_confidence, score_tail_mass,
+    validate_judge_extensions, validate_judge_response, AbsorbJudgeOutcome, ChoiceGate,
+    ComposedJudgeCriteria, ConsolidateJudgeOutcome, IngestAccessJudgeOutcome,
+    IngestReviewJudgeOutcome, Judge, JudgeAnswer, JudgeAsset, JudgeBand, JudgeBoxBounds,
+    JudgeContractLayer, JudgeCriteriaModule, JudgeProvenance, JudgeQuestion, JudgeRequest,
+    JudgeResponse, JudgeRule, JudgeThresholds, JudgeUsage, NoulCriteria, ScoreGate,
+    SystemOneJsonJudge, ABSORB_Q_CONTRADICTS, ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT,
+    ABSORB_Q_MULTI_FACT, ABSORB_Q_NOISE, ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
+    CONSOLIDATE_Q_CONTRADICTION, CONSOLIDATE_Q_DURABLE_PATTERN, CONSOLIDATE_Q_POLICY_REDLINE,
+    CONSOLIDATE_Q_STALE_KNOWLEDGE, INGEST_ACCESS_Q_COMPANION, INGEST_ACCESS_Q_KIND,
+    INGEST_ACCESS_Q_PROMPT_INJECTION, INGEST_REVIEW_Q_CONTRADICTS, INGEST_REVIEW_Q_NEEDS_REVISION,
+    INGEST_REVIEW_Q_PROMPT_INJECTION, INGEST_REVIEW_Q_SUPPORTED, JUDGE_ABSORB_METHODOLOGY,
+    JUDGE_CONSOLIDATE_METHODOLOGY, JUDGE_INGEST_ACCESS_METHODOLOGY,
+    JUDGE_INGEST_REVIEW_METHODOLOGY, MAX_CHOICE_OPTIONS, MAX_SCORE_LEVELS,
+};
 // The workflow facade's return types and the provider traits a host builds its mocks with: a
 // consumer that links only this crate reads a pack and an absorb outcome, and implements its
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.

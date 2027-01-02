@@ -1382,7 +1382,9 @@ impl SpiMindWorkflows {
             };
             let recalled: Vec<Value> = records
                 .iter()
-                .map(|record| json!({ "record_id": record_id(record), "text": record_text(record) }))
+                .map(
+                    |record| json!({ "record_id": record_id(record), "text": record_text(record) }),
+                )
                 .collect();
             let judge_request = JudgeRequest {
                 model: None,
@@ -1400,7 +1402,12 @@ impl SpiMindWorkflows {
             let judge_response = judge.evaluate(&judge_request).await?;
             validate_judge_response(&judge_request, &judge_response)?;
             let thresholds = JudgeThresholds::default();
-            match evaluate_absorb_judge(criteria, &judge_response, !records.is_empty(), &thresholds)? {
+            match evaluate_absorb_judge(
+                criteria,
+                &judge_response,
+                !records.is_empty(),
+                &thresholds,
+            )? {
                 AbsorbJudgeOutcome::Promote => {
                     let provenance = JudgeProvenance::from_response(
                         criteria,
@@ -2205,9 +2212,7 @@ impl SpiMindWorkflows {
         let Some(reasoner) = caps.reasoner else {
             return Err(SpiError::ReasonerUnavailable);
         };
-        let composed = composed
-            .as_ref()
-            .ok_or(SpiError::ReasonerUnavailable)?;
+        let composed = composed.as_ref().ok_or(SpiError::ReasonerUnavailable)?;
         let payload = json!({
             "subject_id": request.subject_id,
             "context": request.context,

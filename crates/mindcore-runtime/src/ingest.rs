@@ -30,7 +30,11 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
 use mindcore_base::write_lint;
 use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
-use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
+use mindcore_spi::{
+    compose_ingest_review_judge_criteria, evaluate_ingest_review_judge, validate_judge_response,
+    HostServices, IngestReviewJudgeOutcome, Judge, JudgeRequest, JudgeThresholds, PolicyDecision,
+    PolicyHook, Reasoner, SettlementDraft, SpiError,
+};
 use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
@@ -1463,6 +1467,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.extractor.reasoner),
+            None,
             self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
@@ -1613,6 +1618,7 @@ impl Mind {
             &documents,
             pending,
             Arc::clone(&providers.reviewer.reasoner),
+            self.judge(),
             self.host_services().clone(),
         );
         while let Some(completed) = roles.next().await {
@@ -3299,6 +3305,7 @@ struct RoleCalls<'a> {
     documents: &'a BTreeMap<&'a str, Arc<String>>,
     pending: std::vec::IntoIter<RoleCall<'a>>,
     reasoner: Arc<dyn Reasoner>,
+    judge: Option<Arc<dyn Judge>>,
     services: HostServices,
     replies: Arc<RoleReplies>,
     cancellation: Arc<RoleCancellation>,
@@ -3321,6 +3328,7 @@ impl<'a> RoleCalls<'a> {
         documents: &'a BTreeMap<&'a str, Arc<String>>,
         pending: Vec<RoleCall<'a>>,
         reasoner: Arc<dyn Reasoner>,
+        judge: Option<Arc<dyn Judge>>,
         services: HostServices,
     ) -> Self {
         Self {
@@ -3331,6 +3339,7 @@ impl<'a> RoleCalls<'a> {
             documents,
             pending: pending.into_iter(),
             reasoner,
+            judge,
             services,
             replies: Arc::new(RoleReplies::default()),
             cancellation: Arc::new(RoleCancellation::default()),
@@ -3367,6 +3376,7 @@ impl<'a> RoleCalls<'a> {
             let ordinal = chunk.ordinal;
             let role = self.role;
             let reasoner = Arc::clone(&self.reasoner);
+            let judge = self.judge.clone();
             let services = self.services.clone();
             let replies = Arc::clone(&self.replies);
             let cancellation = Arc::clone(&self.cancellation);
@@ -3375,15 +3385,28 @@ impl<'a> RoleCalls<'a> {
             // the provider calls already running, and the panic boundary is this thread's own.
             std::thread::spawn(move || {
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drive_role_call(
-                        &services,
-                        role,
-                        &reasoner,
-                        payload,
-                        ordinal,
-                        claims,
-                        &cancellation,
-                    )
+                    if let Some(ref judge) = judge {
+                        drive_role_call_with_judge(
+                            &services,
+                            role,
+                            &reasoner,
+                            judge,
+                            payload,
+                            ordinal,
+                            claims,
+                            &cancellation,
+                        )
+                    } else {
+                        drive_role_call(
+                            &services,
+                            role,
+                            &reasoner,
+                            payload,
+                            ordinal,
+                            claims,
+                            &cancellation,
+                        )
+                    }
                 }));
                 match answer {
                     Ok(Ok(Some(reply))) => replies.push(Ok(reply)),
@@ -3443,6 +3466,124 @@ fn drive_role_call(
     // The phase's mark travels into the host-submitted future: the host executor polls the call
     // with the same cancellation protocol, and answers a cancelled outcome through the erased
     // completion instead of a reply nobody reads.
+    let cancellation = Arc::clone(cancellation);
+    let task = Box::pin(async move {
+        Box::new(poll_cancellable(work, cancellation).await) as Box<dyn Any + Send>
+    });
+    let answer = services
+        .completion()
+        .complete_erased(task)
+        .map_err(|_| ())?;
+    answer
+        .downcast::<Option<PhaseReply>>()
+        .map(|outcome| *outcome)
+        .map_err(|_| ())
+}
+
+/// Evaluate each extracted claim in an `IngestReview` payload with `judge`.
+///
+/// Returns `Ok(Some(value))` when every claim resolves to a high-certainty
+/// `accept` or `reject` decision without redlines or revision requests;
+/// returns `Ok(None)` when any claim must escalate to `Reasoner`; propagates
+/// any `SpiError` unchanged (never coerces errors to `reject` or `accept`).
+pub(crate) async fn try_judge_ingest_review(
+    judge: &dyn Judge,
+    payload: &str,
+    include_kind_field: bool,
+) -> Result<Option<Value>, SpiError> {
+    let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+        return Ok(None);
+    };
+    let Some(claims) = parsed.get("claims").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(chunk_text) = parsed.get("chunk_text").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if claims.is_empty() {
+        return Ok(None);
+    }
+    let criteria = compose_ingest_review_judge_criteria()?;
+    let thresholds = JudgeThresholds::default();
+    let mut decisions = Vec::with_capacity(claims.len());
+    for claim in claims {
+        let Some(index) = claim.get("index").and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let request = JudgeRequest {
+            model: None,
+            state: json!({
+                "claim": claim,
+                "source_chunk": chunk_text,
+            }),
+            questions: criteria.questions.clone(),
+            assets: None,
+        };
+        let response = judge.evaluate(&request).await?;
+        validate_judge_response(&request, &response)?;
+        let (action, reason) =
+            match evaluate_ingest_review_judge(&criteria, &response, &thresholds)? {
+                IngestReviewJudgeOutcome::Accept { reason } => ("accept", reason),
+                IngestReviewJudgeOutcome::Reject { reason } => ("reject", reason),
+                IngestReviewJudgeOutcome::EscalateToReasoner { .. } => return Ok(None),
+            };
+        let mut entry = serde_json::Map::new();
+        entry.insert("index".to_owned(), json!(index));
+        entry.insert("action".to_owned(), json!(action));
+        entry.insert("reason".to_owned(), json!(reason));
+        if include_kind_field {
+            entry.insert("kind".to_owned(), Value::Null);
+        }
+        entry.insert("content".to_owned(), Value::Null);
+        decisions.push(Value::Object(entry));
+    }
+    Ok(Some(json!({ "decisions": decisions })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_role_call_with_judge(
+    services: &HostServices,
+    role: Role,
+    reasoner: &Arc<dyn Reasoner>,
+    judge: &Arc<dyn Judge>,
+    payload: String,
+    ordinal: u32,
+    claims: Vec<ValidatedClaim>,
+    cancellation: &Arc<RoleCancellation>,
+) -> Result<Option<PhaseReply>, ()> {
+    if cancellation.cancelled() {
+        return Ok(None);
+    }
+    if !matches!(role, Role::Reviewer) {
+        return drive_role_call(
+            services,
+            role,
+            reasoner,
+            payload,
+            ordinal,
+            claims,
+            cancellation,
+        );
+    }
+    let reasoner = Arc::clone(reasoner);
+    let judge = Arc::clone(judge);
+    let work = async move {
+        let reply = match try_judge_ingest_review(judge.as_ref(), &payload, false).await {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => {
+                let request = methodology::review_request(&payload);
+                reasoner.reason_structured(request).await
+            }
+            Err(error) => Err(error),
+        };
+        (ordinal, claims, reply)
+    };
+    if services.completion_is_inline() {
+        return Ok(futures_executor::block_on(poll_cancellable(
+            work,
+            Arc::clone(cancellation),
+        )));
+    }
     let cancellation = Arc::clone(cancellation);
     let task = Box::pin(async move {
         Box::new(poll_cancellable(work, cancellation).await) as Box<dyn Any + Send>

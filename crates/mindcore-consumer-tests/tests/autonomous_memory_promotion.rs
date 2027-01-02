@@ -1213,6 +1213,7 @@ async fn run_reasoned_arm(
         MindProviders {
             embedder,
             reasoner: Some(reasoner.clone()),
+            judge: None,
             policy_hook,
             lens: None,
             prompt_extensions: extensions,

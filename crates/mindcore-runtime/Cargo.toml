@@ -351,3 +351,9 @@ required-features = ["spoke"]
 name = "mind_facade"
 path = "examples/mind_facade.rs"
 required-features = ["spoke"]
+
+# The custom Judge example wires `SystemOneJsonJudge` into `Mind`.
+[[example]]
+name = "custom_judge"
+path = "examples/custom_judge.rs"
+required-features = ["spoke"]

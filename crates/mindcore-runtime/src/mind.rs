@@ -1766,6 +1766,13 @@ impl Mind {
         self
     }
 
+    /// Attach a System One decision-model [`mindcore_spi::Judge`] capability to this handle.
+    #[must_use]
+    pub fn with_judge(mut self, judge: Arc<dyn mindcore_spi::Judge>) -> Self {
+        self.providers.judge = Some(judge);
+        self
+    }
+
     /// Compose the host's timer and worker seams for this handle: the same value
     /// every workflow call, its nested provider calls and its tools run on.
     ///
@@ -1809,6 +1816,10 @@ impl Mind {
 
     pub(crate) fn ingest_providers(&self) -> Option<&crate::ingest::IngestProviders> {
         self.ingest.as_ref()
+    }
+
+    pub(crate) fn judge(&self) -> Option<Arc<dyn mindcore_spi::Judge>> {
+        self.providers.judge.clone()
     }
 
     /// The one memory adapter composition every in-process memory operation reuses.

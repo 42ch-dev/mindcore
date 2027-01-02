@@ -264,6 +264,7 @@ fn runtime_only_bare_deadline_refusal() {
         policy_hook: Some(&policy),
         prompt_extensions: &[],
         services: &services,
+        judge: None,
     };
     let principal: Principal = serde_json::from_value(json!({
         "principal_id": "peer.acme",

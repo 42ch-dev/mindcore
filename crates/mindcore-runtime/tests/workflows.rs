@@ -45,6 +45,7 @@ fn bare_caps() -> MindCapabilities<'static> {
         policy_hook: None,
         prompt_extensions: &[],
         services: bare_services(),
+        judge: None,
     }
 }
 const SPACE: &str = "spc_1";

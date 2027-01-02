@@ -330,6 +330,11 @@ impl Mind {
     }
 
     /// The next role call this run needs, or its finished status.
+    ///
+    /// When a [`mindcore_spi::Judge`] is attached, high-certainty `Access::None`
+    /// classifications and non-revising document claim reviews (`accept`/`reject`)
+    /// are resolved and checkpointed automatically before returning the next step.
+    /// Judge errors propagate unchanged (never coerced to `none` or `reject`).
     pub async fn ingest_step(&self, run_id: &str) -> SpokeResult<IngestStep> {
         if let SpokeResult::Reject(reject) = self.ensure_writable() {
             return SpokeResult::Reject(reject);
@@ -338,7 +343,45 @@ impl Mind {
             Ok(session) => session,
             Err(reject) => return SpokeResult::Reject(reject),
         };
-        finish(session.next().await)
+        let Some(judge) = self.judge() else {
+            return finish(session.next().await);
+        };
+        loop {
+            let step = match session.next().await {
+                Ok(step) => step,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let IngestStep::Needs(ref request) = step else {
+                return SpokeResult::Ok(step);
+            };
+            let auto_value = match request.role {
+                IngestRole::Access => {
+                    match try_judge_ingest_access(judge.as_ref(), &request.payload).await {
+                        Ok(value) => value,
+                        Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
+                    }
+                }
+                IngestRole::Reviewer if request.document_id.is_some() => {
+                    match crate::ingest::try_judge_ingest_review(
+                        judge.as_ref(),
+                        &request.payload,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
+                    }
+                }
+                _ => None,
+            };
+            let Some(value) = auto_value else {
+                return SpokeResult::Ok(step);
+            };
+            if let Err(reject) = session.checkpoint(request, &value).await {
+                return SpokeResult::Reject(reject);
+            }
+        }
     }
 
     /// Validate and checkpoint one role answer, then answer the next step.
@@ -1637,5 +1680,47 @@ impl<'a> Session<'a> {
             });
         }
         Ok(())
+    }
+}
+
+/// Pre-classify an `IngestRole::Access` request using `judge`.
+///
+/// Short-circuits only high-certainty `access: "none"` (which requires no
+/// verbatim `anchors` or `date_quote`). Every other access class, weak
+/// companion Noul, redline, or uncertain band returns `Ok(None)` so the caller
+/// falls back to `Reasoner`. Judge errors propagate unchanged.
+async fn try_judge_ingest_access(
+    judge: &dyn mindcore_spi::Judge,
+    payload: &str,
+) -> Result<Option<Value>, mindcore_spi::SpiError> {
+    let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+        return Ok(None);
+    };
+    let criteria = mindcore_spi::compose_ingest_access_judge_criteria()?;
+    let request = mindcore_spi::JudgeRequest {
+        model: None,
+        state: json!({
+            "perspective": parsed.get("perspective").cloned().unwrap_or(Value::Null),
+            "document_window": {
+                "head": parsed.get("document_head").cloned().unwrap_or(Value::Null),
+                "tail": parsed.get("document_tail").cloned().unwrap_or(Value::Null),
+            },
+        }),
+        questions: criteria.questions.clone(),
+        assets: None,
+    };
+    let response = judge.evaluate(&request).await?;
+    mindcore_spi::validate_judge_response(&request, &response)?;
+    match mindcore_spi::evaluate_ingest_access_judge(
+        &criteria,
+        &response,
+        &mindcore_spi::JudgeThresholds::default(),
+    )? {
+        mindcore_spi::IngestAccessJudgeOutcome::NoneShortCircuit => Ok(Some(json!({
+            "access": "none",
+            "anchors": [],
+            "date_quote": null,
+        }))),
+        mindcore_spi::IngestAccessJudgeOutcome::EscalateToReasoner { .. } => Ok(None),
     }
 }

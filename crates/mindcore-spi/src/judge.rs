@@ -429,10 +429,7 @@ pub fn validate_judge_response(
         }
     }
     for (id, question) in &request.questions {
-        let answer = response
-            .answers
-            .get(id)
-            .expect("presence checked above");
+        let answer = response.answers.get(id).expect("presence checked above");
         match (question, answer) {
             (JudgeQuestion::Noul { .. }, JudgeAnswer::Noul { noul }) => {
                 validate_unit_prob(*noul, id, "noul")?;
@@ -500,10 +497,7 @@ pub fn validate_judge_response(
                     validate_prob_sum(sum, id)?;
                 }
             }
-            (
-                JudgeQuestion::Box { .. },
-                JudgeAnswer::Box { bounds, confidence },
-            ) => {
+            (JudgeQuestion::Box { .. }, JudgeAnswer::Box { bounds, confidence }) => {
                 validate_unit_prob(bounds.top, id, "box.top")?;
                 validate_unit_prob(bounds.bottom, id, "box.bottom")?;
                 validate_unit_prob(bounds.left, id, "box.left")?;
@@ -1082,23 +1076,35 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
     let mut access_criteria = BTreeMap::new();
     access_criteria.insert(
         "experienced".to_string(),
-        Value::String("First-hand observation or direct experience by the perspective holder.".to_string()),
+        Value::String(
+            "First-hand observation or direct experience by the perspective holder.".to_string(),
+        ),
     );
     access_criteria.insert(
         "learned".to_string(),
-        Value::String("Second-hand information learned from another person or external source.".to_string()),
+        Value::String(
+            "Second-hand information learned from another person or external source.".to_string(),
+        ),
     );
     access_criteria.insert(
         "receipt".to_string(),
-        Value::String("A formal record, receipt, message, or artifact verifying an event occurred.".to_string()),
+        Value::String(
+            "A formal record, receipt, message, or artifact verifying an event occurred."
+                .to_string(),
+        ),
     );
     access_criteria.insert(
         "own_record".to_string(),
-        Value::String("The perspective holder's own authored notes, journal, or self-record.".to_string()),
+        Value::String(
+            "The perspective holder's own authored notes, journal, or self-record.".to_string(),
+        ),
     );
     access_criteria.insert(
         "none".to_string(),
-        Value::String("The document provides no access evidence relevant to the perspective holder.".to_string()),
+        Value::String(
+            "The document provides no access evidence relevant to the perspective holder."
+                .to_string(),
+        ),
     );
 
     let layer1 = vec![
@@ -1247,9 +1253,16 @@ pub fn evaluate_choice_gate(
                 "companion answer must be a noul".to_string(),
             ));
         };
-        match evaluate_noul_band(*noul, thresholds.companion_noul_low, thresholds.companion_noul_high)
-        {
-            JudgeBand::No => return Ok(ChoiceGate::NoApplicableOption { companion_noul: *noul }),
+        match evaluate_noul_band(
+            *noul,
+            thresholds.companion_noul_low,
+            thresholds.companion_noul_high,
+        ) {
+            JudgeBand::No => {
+                return Ok(ChoiceGate::NoApplicableOption {
+                    companion_noul: *noul,
+                })
+            }
             JudgeBand::Uncertain => {
                 return Ok(ChoiceGate::Escalate {
                     reason: format!("companion noul in uncertain band ({noul:.3})"),
@@ -1336,10 +1349,7 @@ pub fn is_score_bimodal(
 }
 
 /// Sum probability mass at or above `from_level_inclusive`.
-pub fn score_tail_mass(
-    probabilities: &BTreeMap<String, f64>,
-    from_level_inclusive: usize,
-) -> f64 {
+pub fn score_tail_mass(probabilities: &BTreeMap<String, f64>, from_level_inclusive: usize) -> f64 {
     probabilities
         .iter()
         .filter_map(|(key, &prob)| {
@@ -1374,18 +1384,22 @@ pub fn evaluate_score_gate(
             "expected score answer".to_string(),
         ));
     };
-    if is_score_bimodal(probabilities, num_levels, thresholds.score_bimodal_edge_mass) {
+    if is_score_bimodal(
+        probabilities,
+        num_levels,
+        thresholds.score_bimodal_edge_mass,
+    ) {
         return Ok(ScoreGate::Escalate {
             reason: "score distribution is bimodal".to_string(),
         });
     }
     if let Some(boundary) = boundary_from_level {
         let tail = score_tail_mass(probabilities, boundary);
-        if tail >= thresholds.score_boundary_tail_mass && tail <= 1.0 - thresholds.score_boundary_tail_mass {
+        if tail >= thresholds.score_boundary_tail_mass
+            && tail <= 1.0 - thresholds.score_boundary_tail_mass
+        {
             return Ok(ScoreGate::Escalate {
-                reason: format!(
-                    "score boundary tail mass {tail:.3} split across level {boundary}"
-                ),
+                reason: format!("score boundary tail mass {tail:.3} split across level {boundary}"),
             });
         }
     }
@@ -1667,7 +1681,11 @@ pub fn evaluate_ingest_review_judge(
         return Ok(IngestReviewJudgeOutcome::EscalateToReasoner { reason });
     }
     let (_, supported) = noul_band(&response.answers, INGEST_REVIEW_Q_SUPPORTED, thresholds)?;
-    let (_, needs_rev) = noul_band(&response.answers, INGEST_REVIEW_Q_NEEDS_REVISION, thresholds)?;
+    let (_, needs_rev) = noul_band(
+        &response.answers,
+        INGEST_REVIEW_Q_NEEDS_REVISION,
+        thresholds,
+    )?;
     if needs_rev != JudgeBand::No {
         return Ok(IngestReviewJudgeOutcome::EscalateToReasoner {
             reason: "claim may require revision by reasoner".to_string(),
@@ -1725,7 +1743,9 @@ pub fn evaluate_ingest_access_judge(
     let companion = response
         .answers
         .get(INGEST_ACCESS_Q_COMPANION)
-        .ok_or_else(|| SpiError::InvalidJudgeOutput("missing any_access_fits answer".to_string()))?;
+        .ok_or_else(|| {
+            SpiError::InvalidJudgeOutput("missing any_access_fits answer".to_string())
+        })?;
     match evaluate_choice_gate(choice_answer, Some(companion), thresholds)? {
         ChoiceGate::Selected { choice, .. } if choice == "none" => {
             Ok(IngestAccessJudgeOutcome::NoneShortCircuit)
@@ -1784,12 +1804,24 @@ mod tests {
         injection: f64,
     ) -> JudgeResponse {
         let mut answers = BTreeMap::new();
-        answers.insert(ABSORB_Q_LASTING_FACT.into(), JudgeAnswer::Noul { noul: lasting });
+        answers.insert(
+            ABSORB_Q_LASTING_FACT.into(),
+            JudgeAnswer::Noul { noul: lasting },
+        );
         answers.insert(ABSORB_Q_NOISE.into(), JudgeAnswer::Noul { noul: noise });
-        answers.insert(ABSORB_Q_MULTI_FACT.into(), JudgeAnswer::Noul { noul: multi });
+        answers.insert(
+            ABSORB_Q_MULTI_FACT.into(),
+            JudgeAnswer::Noul { noul: multi },
+        );
         answers.insert(ABSORB_Q_DUPLICATE.into(), JudgeAnswer::Noul { noul: dup });
-        answers.insert(ABSORB_Q_SUPERSEDES.into(), JudgeAnswer::Noul { noul: supersedes });
-        answers.insert(ABSORB_Q_CONTRADICTS.into(), JudgeAnswer::Noul { noul: contradicts });
+        answers.insert(
+            ABSORB_Q_SUPERSEDES.into(),
+            JudgeAnswer::Noul { noul: supersedes },
+        );
+        answers.insert(
+            ABSORB_Q_CONTRADICTS.into(),
+            JudgeAnswer::Noul { noul: contradicts },
+        );
         answers.insert(
             ABSORB_Q_PROMPT_INJECTION.into(),
             JudgeAnswer::Noul { noul: injection },
@@ -1810,10 +1842,7 @@ mod tests {
         let choice = JudgeAnswer::Choice {
             choice: "desk_pro".into(),
             confidence: 0.94,
-            probabilities: BTreeMap::from([
-                ("desk_pro".into(), 0.96),
-                ("desk_mini".into(), 0.04),
-            ]),
+            probabilities: BTreeMap::from([("desk_pro".into(), 0.96), ("desk_mini".into(), 0.04)]),
         };
         let weak_companion = JudgeAnswer::Noul { noul: 0.02 };
         assert_eq!(

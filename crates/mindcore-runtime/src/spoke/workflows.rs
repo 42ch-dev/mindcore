@@ -21,9 +21,10 @@ use mindcore_base::ir::{
 };
 use mindcore_spi::{
     page_fact, AbsorbEscalation, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, KnowledgePack,
-    KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
-    SettledRecord, SettledRevision, SnapshotFact, SpiError, WorkflowBinding,
+    CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, JudgeProvenance,
+    KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiError,
+    WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{CognitionCommit, CognitionReceipt, DeliberateOutcome, DeliberateSnapshot};
@@ -66,6 +67,9 @@ const ABSORB_DECISION_OP: &str = "mindcore.absorb.decision";
 
 /// The journal op of a durable escalation marker recorded during `absorb_pending`.
 const ABSORB_ESCALATION_OP: &str = "mindcore.absorb.escalation";
+
+/// The journal op of a zero-migration judge decision provenance marker.
+const JUDGE_DECISION_OP: &str = "mindcore.judge.decision";
 
 /// The journal op of a durable escalation dismissal marker.
 const ESCALATION_DISMISSED_OP: &str = "mindcore.escalation.dismissed";
@@ -2326,6 +2330,73 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         .await;
         finish_transaction!(transaction, loaded, |_, error| internal(format!(
             "absorb escalation read transaction could not commit: {error}"
+        )))
+    }
+
+    async fn record_judge_provenance(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        target_id: &str,
+        provenance: &JudgeProvenance,
+    ) -> Result<(), SpiError> {
+        let requester = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = crate::spoke::policy::timestamp(Utc::now());
+        let digest = blake3::hash(
+            format!(
+                "{space_id}:{subject_id}:{idempotency_key}:{target_id}:{}:{}",
+                provenance.model, provenance.route
+            )
+            .as_bytes(),
+        )
+        .to_hex();
+        let receipt_id = format!("jdg_{}", &digest.as_str()[..24]);
+        let mut result = serde_json::to_value(provenance)
+            .map_err(|error| internal(format!("judge provenance could not be encoded: {error}")))?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("target_id".to_string(), json!(target_id));
+        }
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
+        let recorded = async {
+            self.adapter
+                .require_space_grants(&mut transaction, principal, space_id, &["recall"])
+                .await?;
+            let marker = MemoryJournalRow {
+                seq: 0,
+                receipt_id: receipt_id.clone(),
+                space_id: space.clone(),
+                subject_id: SubjectId::new(subject_id.to_string()),
+                requester: CallerId::new(requester),
+                operation: JUDGE_DECISION_OP.to_string(),
+                idempotency_key: Some(idempotency_key.to_string()),
+                state: "applied".to_string(),
+                targets: Vec::new(),
+                result: Some(result),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            if SqliteMemoryRepository
+                .journal_intent(&mut transaction, &space, &receipt_id)
+                .await
+                .map_err(|error| internal(format!("judge provenance could not be read: {error}")))?
+                .is_none()
+            {
+                SqliteMemoryRepository
+                    .insert_journal_intent(&mut transaction, &marker)
+                    .await
+                    .map_err(|error| {
+                        internal(format!("judge provenance could not be written: {error}"))
+                    })?;
+            }
+            Ok(())
+        }
+        .await;
+        finish_transaction!(transaction, recorded, |_, error| internal(format!(
+            "judge provenance transaction could not commit: {error}"
         )))
     }
 
