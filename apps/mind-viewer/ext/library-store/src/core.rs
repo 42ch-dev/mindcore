@@ -6,6 +6,7 @@
 //! only. Writes go through a temporary file in the target directory and a
 //! rename, and every path the store touches is checked for symlinks first.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -393,6 +394,13 @@ impl Store {
         for document in documents {
             let bytes = document.text.as_bytes();
             let digest = hex::encode(Sha256::digest(bytes));
+            if library
+                .documents
+                .iter()
+                .any(|stored| stored.path == document.path && stored.digest == digest)
+            {
+                continue;
+            }
             remove_path(&mut library, &document.path);
             if let Some(existing) = library
                 .documents
@@ -449,6 +457,7 @@ impl Store {
             }
         }
         self.save_library(&library)?;
+        self.prune_blobs(&library)?;
         Ok(library)
     }
 
@@ -472,6 +481,7 @@ impl Store {
         }
         library.updated_at = now_iso();
         self.save_library(&library)?;
+        self.prune_blobs(&library)?;
         Ok(library)
     }
 
@@ -621,6 +631,44 @@ impl Store {
 
     fn run_path(&self, run_id: &str) -> PathBuf {
         self.runs_root().join(format!("{run_id}.json"))
+    }
+
+    /// Deletes blob files whose digest no document in `library` references.
+    fn prune_blobs(&self, library: &Library) -> Result<(), StoreError> {
+        let referenced: HashSet<&str> = library
+            .documents
+            .iter()
+            .map(|document| document.digest.as_str())
+            .collect();
+        let dir = self.blobs_dir(&library.id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StoreError::Io);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(StoreError::Io),
+        }
+        for entry in fs::read_dir(&dir).map_err(|_| StoreError::Io)? {
+            let entry = entry.map_err(|_| StoreError::Io)?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| referenced.contains(name)) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(StoreError::Io);
+                    }
+                    fs::remove_file(&path).map_err(|_| StoreError::Io)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(StoreError::Io),
+            }
+        }
+        Ok(())
     }
 
     fn ensure_dir(&self, path: &Path) -> Result<(), StoreError> {
