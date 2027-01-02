@@ -346,8 +346,9 @@ impl Mind {
         let Some(judge) = self.judge() else {
             return finish(session.next().await);
         };
-        // P1 ACL-first: enforce live grant, subject fence, and space freeze before any Judge call.
-        if let Err(reject) = session.require_writable().await {
+        // P1 ACL-first (Judge path only): enforce space freeze, live knowledge_read/write grants,
+        // and active-only subject status before any Judge call without altering legacy `judge: None`.
+        if let Err(reject) = session.require_judge_writable().await {
             return SpokeResult::Reject(reject);
         }
         loop {
@@ -368,11 +369,12 @@ impl Mind {
                         Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
                     }
                 }
-                IngestRole::Reviewer if request.document_id.is_some() => {
+                IngestRole::Reviewer => {
+                    let include_kind_field = request.document_id.is_some();
                     match crate::ingest::try_judge_ingest_review(
                         judge.as_ref(),
                         &request.payload,
-                        true,
+                        include_kind_field,
                     )
                     .await
                     {
@@ -875,6 +877,11 @@ impl<'a> Session<'a> {
 
     /// The space's live freeze state: a frozen Mind accepts no journal write from this session.
     pub(super) async fn require_writable(&self) -> Result<(), SpokeReject> {
+        lift(super::production::production_open(&self.authority, &self.space_id).await)
+    }
+
+    /// Strict ACL admission scoped exclusively to the automatic `Judge` ingest path.
+    pub(super) async fn require_judge_writable(&self) -> Result<(), SpokeReject> {
         let mut lease = self.authority.connection.acquire().await.map_err(|error| {
             internal_reject(format!("the space state read could not begin: {error}"))
         })?;
@@ -883,7 +890,7 @@ impl<'a> Session<'a> {
             .map_err(|error| {
                 internal_reject(format!("the space state read could not begin: {error}"))
             })?;
-        let check = verify_ingest_write_admission(
+        let check = verify_ingest_judge_write_admission(
             &mut transaction,
             &self.space_id,
             &self.requester,
@@ -926,7 +933,8 @@ impl<'a> Session<'a> {
                     internal_reject(format!("checkpoint transaction could not begin: {error}"))
                 })?;
         if let Err(reject) =
-            verify_ingest_write_admission(&mut transaction, &space, &requester, &subject_id).await
+            verify_ingest_judge_write_admission(&mut transaction, &space, &requester, &subject_id)
+                .await
         {
             let _ = transaction.rollback().await;
             return Err(reject);
@@ -1024,6 +1032,66 @@ impl<'a> Session<'a> {
                 }
                 Ok(())
             }
+            IngestRole::Reviewer => {
+                // Judgment review leg (`document_id: None`, `reviewer_schema_for(false)`).
+                let ordinal = self.review_batch_of(request).await?;
+                let review_ord = crate::ingest::production_judgment::review_row(ordinal);
+                if self.batches.contains_key(&review_ord) {
+                    return Err(internal_reject("the judgment review is already answered"));
+                }
+                let items = self.batch_items(ordinal).await?;
+                let inputs = self.batch_inputs(ordinal, &items).await?;
+                let syn_ord = crate::ingest::production_judgment::synthesis_row(ordinal);
+                let synthesis = match self.batches.get(&syn_ord).cloned() {
+                    Some(synthesis) => synthesis,
+                    None => {
+                        return Err(internal_reject(
+                            "the judgment review arrived before its synthesis",
+                        ))
+                    }
+                };
+                let validated = self.validated_synthesis(&synthesis, &inputs)?;
+                lift(crate::ingest::perspective::validate_judgment_review(
+                    value, &validated,
+                ))?;
+                let input_digest = self.review_input_digest(&inputs, &validated)?;
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the judgment review is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                let written = sqlx::query(
+                    "INSERT INTO ingest_batches \
+                     (space_id, requester, run_id, ordinal, input_digest, output_json, output_digest, \
+                      created_at) \
+                     SELECT ?, ?, ?, ?, ?, ?, ?, ? \
+                     WHERE EXISTS (SELECT 1 FROM ingest_runs \
+                                   WHERE space_id = ? AND requester = ? AND run_id = ?) \
+                     ON CONFLICT (space_id, requester, run_id, ordinal) DO NOTHING",
+                )
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(i64::from(review_ord))
+                .bind(&input_digest)
+                .bind(&output)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("judgment review checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    return Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the judgment review is already journaled".to_owned(),
+                        details: None,
+                    });
+                }
+                Ok(())
+            }
             _ => {
                 let _ = transaction.rollback().await;
                 return self.checkpoint(request, value).await;
@@ -1051,6 +1119,7 @@ impl<'a> Session<'a> {
                 }
                 Ok(())
             }
+            IngestRole::Reviewer if request.document_id.is_none() => self.reload_batches().await,
             IngestRole::Reviewer => {
                 self.reload_checkpoints().await?;
                 self.reload_chunks().await
@@ -1379,8 +1448,6 @@ impl<'a> Session<'a> {
         request: &RoleRequest,
         value: &Value,
     ) -> Result<(), SpokeReject> {
-        // Re-verify live grant, subject fence, and space freeze before writing any checkpoint.
-        self.require_writable().await?;
         let (space, requester, run_id) = self.key_parts();
         let key = RunKey {
             space_id: &space,
@@ -1946,8 +2013,9 @@ async fn try_judge_ingest_access(
     }
 }
 
-/// Verify space freeze, live write grant, and unfenced subject inside an active transaction.
-async fn verify_ingest_write_admission(
+/// Verify space freeze, live `knowledge_read`/`knowledge_write` grants, and
+/// `active`-only subject status inside an active transaction for Judge paths.
+async fn verify_ingest_judge_write_admission(
     transaction: &mut mindcore_sqlite::TransactionGuard<'_>,
     space_id: &str,
     requester: &str,

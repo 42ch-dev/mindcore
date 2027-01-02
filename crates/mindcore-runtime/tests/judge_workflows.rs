@@ -558,6 +558,68 @@ async fn p2_settlement_chain_enforces_human_review_policy_and_domain_lens_for_ju
 }
 
 #[tokio::test]
+async fn judge_direct_promote_refuses_write_lint_violation_and_enforces_cas() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let judge = absorb_judge(
+        Arc::clone(&calls),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let (store, mind) = setup_mind(&dir, MindProviders::default().with_judge(judge)).await;
+
+    // A WriteLint-failing candidate (embedded secret token) is rejected before any Judge call or write.
+    let bad_text = "api key is sk-1234567890abcdefghijklmnop";
+    let bad_content = json!({ "text": bad_text });
+    let bad_ext = json!({
+        "mindcore": { "source_id": "s1", "quote_span": { "start": 0, "end": bad_text.len() } }
+    });
+    let refused = mind
+        .absorb(&capture_for(
+            bad_text,
+            "cap-wl-fail",
+            &bad_content,
+            &bad_ext,
+        ))
+        .await;
+    assert!(
+        matches!(refused, SpokeResult::Reject(_)),
+        "WriteLint violation must refuse before settlement"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let rec_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
+        .fetch_one(&mut *store.connection().acquire().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rec_count, 0);
+
+    // Valid candidate settles through CAS review with exactly one record and receipt provenance.
+    let ok_text = "the east gate opens at dawn";
+    let ok_content = json!({ "text": ok_text });
+    let ok_ext = json!({
+        "mindcore": { "source_id": "s2", "quote_span": { "start": 0, "end": ok_text.len() } }
+    });
+    let settled = ok(
+        mind.absorb(&capture_for(ok_text, "cap-wl-ok", &ok_content, &ok_ext))
+            .await,
+        "absorb valid after WriteLint refusal",
+    );
+    assert!(matches!(
+        settled.as_slice(),
+        [AbsorbCandidateOutcome::Settled { .. }]
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    store.close().await;
+}
+
+#[tokio::test]
 async fn p1_acl_first_refuses_revoked_caller_with_zero_judge_calls() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = MindStore::open(&dir.path().join("mind.db"))

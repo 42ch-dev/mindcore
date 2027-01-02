@@ -18,6 +18,11 @@ use spoke_operations::{SpokeReject, SpokeRejectCode};
 ///
 /// Held as owned handles so a handler can live for the whole responder session; each call borrows
 /// them into [`MindCapabilities`].
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept directly constructible with
+/// `..Default::default()` in the `0.x` minor bump (preferring [`Self::with_judge`]
+/// and [`Default`] for forward compatibility), while [`mindcore_spi::JudgeQuestion`]
+/// and [`mindcore_spi::JudgeAnswer`] are `#[non_exhaustive]` for wire extensibility.
 #[derive(Clone)]
 pub struct MindProviders {
     /// Embedding capability, when the host provides one.

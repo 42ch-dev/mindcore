@@ -3592,20 +3592,35 @@ pub(crate) async fn try_judge_ingest_review(
     let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
         return Ok(None);
     };
-    let Some(claims) = parsed.get("claims").and_then(Value::as_array) else {
+    let (items, source_context): (&[Value], Value) = if let (Some(claims), Some(chunk_text)) = (
+        parsed.get("claims").and_then(Value::as_array),
+        parsed.get("chunk_text").and_then(Value::as_str),
+    ) {
+        (claims.as_slice(), Value::String(chunk_text.to_owned()))
+    } else if let (Some(judgments), Some(batch_items)) = (
+        parsed.get("judgments").and_then(Value::as_array),
+        parsed.get("batch_items"),
+    ) {
+        // Judgment review leg (`document_id: None`, `reviewer_schema_for(false)`).
+        let current = parsed
+            .get("current_judgments")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        (
+            judgments.as_slice(),
+            json!({ "batch_items": batch_items, "current_judgments": current }),
+        )
+    } else {
         return Ok(None);
     };
-    let Some(chunk_text) = parsed.get("chunk_text").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    if claims.is_empty() {
+    if items.is_empty() {
         return Ok(None);
     }
     let criteria = compose_ingest_review_judge_criteria()?;
     let thresholds = JudgeThresholds::default();
-    let mut decisions = Vec::with_capacity(claims.len());
-    let mut provenances = Vec::with_capacity(claims.len());
-    for claim in claims {
+    let mut decisions = Vec::with_capacity(items.len());
+    let mut provenances = Vec::with_capacity(items.len());
+    for claim in items {
         let Some(index) = claim.get("index").and_then(Value::as_u64) else {
             return Ok(None);
         };
@@ -3613,7 +3628,7 @@ pub(crate) async fn try_judge_ingest_review(
             model: None,
             state: json!({
                 "claim": claim,
-                "source_chunk": chunk_text,
+                "source_chunk": &source_context,
             }),
             questions: criteria.questions.clone(),
             assets: None,

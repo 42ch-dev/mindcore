@@ -737,6 +737,86 @@ async fn multi_claim_ingest_judge_provenance_writes_distinct_receipts_and_review
 }
 
 #[tokio::test]
+async fn archived_subject_preserves_legacy_ingest_step_without_judge_and_blocks_with_judge() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.legacy.equiv", &[DOC_A]).await;
+    let subject_id = fixture.profile.subject_id.clone();
+    let handle = fixture.start("run.legacy.equiv", &import).await;
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'archived' WHERE space_id = ? AND subject_id = ?",
+    )
+    .bind(fixture.mind.as_str())
+    .bind(&subject_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("archive subject");
+
+    // Legacy `judge: None` preserves exact base behavior (`Ok(IngestStep::Needs(_))`).
+    let legacy_step = ok(handle.ingest_step("run.legacy.equiv").await);
+    assert!(matches!(legacy_step, IngestStep::Needs(_)));
+
+    // With `Judge` attached, strict admission fails closed with 0 Judge calls and 0 writes.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(access_none_judge_json())
+        }
+    }));
+    let judge_handle = handle.with_judge(judge);
+    assert_eq!(
+        refused(judge_handle.ingest_step("run.legacy.equiv").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn judgment_review_fast_path_handles_document_id_none_without_kind_field() {
+    let payload = json!({
+        "leg": "judgments",
+        "batch_items": [{ "id": "item_1", "text": "The gate closes at dusk." }],
+        "current_judgments": [],
+        "judgments": [{
+            "index": 0,
+            "target": "gate schedule",
+            "statement": "The gate closes at dusk.",
+            "as_of": "2026-01-01",
+            "supersedes": null,
+            "evidence": ["item_1"]
+        }]
+    })
+    .to_string();
+    let judge = mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(json!({
+            "model": "jev-1.16.0-test",
+            "answers": {
+                mindcore_spi::INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": 0.94 },
+                mindcore_spi::INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": 0.04 },
+                mindcore_spi::INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": 0.02 },
+                mindcore_spi::INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                mindcore_spi::INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+            },
+            "usage": { "input_tokens": 55, "output_tokens": 11 }
+        })
+        .to_string())
+    });
+    let (reply, provenances) = crate::ingest::try_judge_ingest_review(&judge, &payload, false)
+        .await
+        .expect("judgment review eval")
+        .expect("accept fast-path for judgment review");
+    assert_eq!(reply["decisions"][0]["action"], "accept");
+    assert!(
+        reply["decisions"][0].get("kind").is_none(),
+        "reviewer_schema_for(false) must omit `kind`"
+    );
+    assert_eq!(provenances.len(), 1);
+    assert_eq!(provenances[0].route, "judge_ingest_review_accept");
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;

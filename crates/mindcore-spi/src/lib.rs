@@ -122,6 +122,12 @@ use spoke_schemas::{
 /// [`SpiError::Settlement`] preserves the structured [`SpokeReject`] —
 /// including its retry details — so revision and outcome-uncertain refusals
 /// never collapse into provider failures.
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept exhaustive in `0.x` so callers
+/// explicitly handle every typed error variant (including [`Self::JudgeUnavailable`],
+/// [`Self::JudgeFailed`], and [`Self::InvalidJudgeOutput`]) rather than silently
+/// folding them into a wildcard arm. By contrast, [`JudgeQuestion`] and
+/// [`JudgeAnswer`] carry `#[non_exhaustive]` for wire-primitive extensibility.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SpiError {
     /// No embedder was injected, or the embedder declared no serving identity.
@@ -559,6 +565,11 @@ pub trait DomainLens: Send + Sync {
 /// clustering for `consolidate`. `services` is the
 /// host's own timer and worker seam: it is passed in, never looked up, so one
 /// call never mixes two hosts' execution ownership.
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept constructible directly in the
+/// `0.x` minor bump so existing callers keep exhaustive compile-time checks for
+/// newly added first-class capabilities (`judge`); [`JudgeQuestion`] and
+/// [`JudgeAnswer`] are `#[non_exhaustive]` for wire-primitive extensibility.
 pub struct MindCapabilities<'a> {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<&'a dyn Embedder>,
