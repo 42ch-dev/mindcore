@@ -11,7 +11,9 @@ import type {
   ConsolidateInput,
   ConsolidateReportView,
   ConsolidateStep,
+  MindcoreRefusal,
   ReasonerStepRequest,
+  SpokeRejectCode,
 } from "mindcore";
 
 import {
@@ -175,8 +177,8 @@ function expectSanitized(text: string): void {
   }
 }
 
-function refusal(code: string, message: string, details?: unknown): Error {
-  const error = new Error(message) as Error & { code: string; details?: unknown };
+function refusal(code: SpokeRejectCode, message: string, details?: unknown): Error & MindcoreRefusal {
+  const error = new Error(message) as Error & MindcoreRefusal;
   error.code = code;
   if (details !== undefined) {
     error.details = details;
